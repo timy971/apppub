@@ -45,10 +45,10 @@ export function IosTestPrerequisites({ state, project, onOpenLink }: {
           <Button type="button" size="sm" variant="outline" onClick={() => onOpenLink(XCODE_URL)}><ExternalLink className="h-3.5 w-3.5" /> Télécharger Xcode</Button>
         </SetupItem>
         <SetupItem status={initial} title="2. Première ouverture de Xcode">
-          <p className="text-xs text-muted-foreground">Ouvrez Xcode depuis le dossier Applications, acceptez la licence et laissez les composants initiaux s’installer. Revenez ensuite dans AppPublisher et cliquez sur Actualiser (ou Vérifier l’installation).</p>
+          <p className="text-xs text-muted-foreground">Ouvrez Xcode depuis le dossier Applications, acceptez la licence et installez les composants initiaux. Si Xcode n’est pas reconnu, vérifiez Xcode → Settings → Locations → Command Line Tools (sélectionnez Xcode). Revenez ensuite dans AppPublisher et cliquez sur Actualiser.</p>
         </SetupItem>
         <SetupItem status={runtime} title="3. Simulateur iOS / iPadOS">
-          <p className="text-xs text-muted-foreground">Une version d’iOS doit être installée. Après la vérification, AppPublisher propose le bouton « Installer le simulateur iOS » si nécessaire. Pour choisir une autre version : Xcode → Settings → Components (ou Platforms selon la version).</p>
+          <p className="text-xs text-muted-foreground">Une version d’iOS doit être installée. Après la vérification, AppPublisher propose le bouton « Installer le simulateur iOS » si nécessaire. Pour choisir une autre version : Xcode → Settings → Components (ou Platforms selon la version). Xcode 27 et versions ultérieures utilisent Device Hub au lieu de l’ancienne application Simulator.</p>
           <Button type="button" size="sm" variant="outline" onClick={() => onOpenLink(COMPONENTS_URL)}><ExternalLink className="h-3.5 w-3.5" /> Guide officiel Apple</Button>
         </SetupItem>
         {project.detected.hasPackageJson && <SetupItem status="unknown" title="4. Outils pour compiler le projet web">

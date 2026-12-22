@@ -56,6 +56,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
     const diagnostic = [
       "Diagnostic simulateur iOS / iPadOS",
       "État : " + catalog.setupState,
+      "Interface : " + (catalog.viewer === "device-hub" ? "Device Hub" : catalog.viewer === "simulator" ? "Simulator" : "Non détectée"),
       ...(catalog.hint ? [catalog.hint] : []),
       `Versions détectées : ${catalog.runtimes.length}`,
       ...catalog.runtimes.map(r => `${r.name} — ${catalog.profiles.filter(p => p.runtimeId === r.id).length} modèles, ${catalog.devices.filter(d => d.runtimeId === r.id).length} appareils créés`),
@@ -132,6 +133,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
           {catalog && <>
             {catalog.hint && <p className="rounded-lg border p-3 text-sm" role="status">{catalog.hint}</p>}
             {catalog.ready && <div className="space-y-3 rounded-lg border p-3">
+              {catalog.viewer === "device-hub" && <p className="text-xs text-muted-foreground">Xcode utilise Device Hub pour afficher les simulateurs.</p>}
               <label className="block space-y-1 text-sm font-medium">
                 <span>Version iOS / iPadOS</span>
                 <select className={field} value={runtime} onChange={event => { setRuntime(event.target.value); setSelection(""); }} disabled={disabled}>
@@ -173,9 +175,14 @@ export function IosTestCard({ project, building, onBusyChange }: {
           {(busy || nativeBusy) && <p className="rounded-lg bg-muted p-3 text-sm" role="status" aria-live="polite"><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />{stage || "Préparation…"} Gardez AppPublisher ouvert.</p>}
           {error && <p className="rounded-lg border border-danger/40 p-3 text-sm break-words whitespace-pre-wrap" role="alert">{error}</p>}
           {result && <div className="rounded-lg border border-success/40 p-3 text-sm" role="status">
-            <p className="flex items-center gap-2 font-medium"><CheckCircle2 className="h-4 w-4 text-success" /> Application ouverte sur {result.deviceName}</p>
+            <p className="flex items-center gap-2 font-medium"><CheckCircle2 className="h-4 w-4 text-success" /> Application lancée sur {result.deviceName}</p>
             <p className="mt-1 text-muted-foreground">{result.runtime} · {result.bundleId}</p>
-            <p className="mt-1 text-xs text-muted-foreground">Vous pouvez tester l’application dans la fenêtre Simulator. Le lancement ne valide pas ses fonctionnalités.</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {result.viewerOpened === false
+                ? "Si la fenêtre ne s’affiche pas, ouvrez Xcode → Open Developer Tool → Device Hub (ou Simulator) et sélectionnez l’appareil indiqué."
+                : `Vous pouvez tester l’application dans ${result.viewer === "device-hub" ? "Device Hub" : "Simulator"}. Si nécessaire, sélectionnez l’appareil indiqué.`}
+              {" "}Le lancement ne valide pas ses fonctionnalités.
+            </p>
           </div>}
           <p className="text-xs text-muted-foreground">Build Debug local dans une copie temporaire. Pas de publication ni de signature de distribution. Testez aussi les fonctions matérielles sur un vrai iPhone.</p>
         </div>

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId } = require("../electron/ios-simulator.cjs");
+const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer } = require("../electron/ios-simulator.cjs");
 
 const runtime = "com.apple.CoreSimulator.SimRuntime.iOS-18-5";
 const older = "com.apple.CoreSimulator.SimRuntime.iOS-17-5";
@@ -63,10 +63,8 @@ test("Xcode is unavailable outside macOS and first-launch failure is guided", as
   const unsupported = await new IosSimulator({ platform: "linux" }).inspect();
   assert.equal(unsupported.ready, false);
   assert.equal(unsupported.setupState, "unsupported");
-  if (!fs.existsSync("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild")) {
-    const missing = await new IosSimulator({ platform: "darwin", run: async () => "/nonexistent/xcode" }).inspect();
-    assert.equal(missing.setupState, "xcode-missing");
-  }
+  const missing = await new IosSimulator({ platform: "darwin", applicationsDirs: [], run: async () => "/nonexistent/xcode" }).inspect();
+  assert.equal(missing.setupState, "xcode-missing");
   const em = new IosSimulator({ platform: "darwin", findDeveloper: () => "/Xcode", run: async () => { throw Error("not ready"); } });
   const unconfigured = await em.inspect();
   assert.equal(unconfigured.setupState, "xcode-setup");
@@ -76,6 +74,72 @@ test("Xcode is unavailable outside macOS and first-launch failure is guided", as
   assert.equal(result.ready, false);
   assert.equal(result.canDownload, true);
   assert.equal(result.setupState, "runtime-missing");
+});
+
+function fakeXcode(root, name, viewer) {
+  const app = path.join(root, name);
+  const developer = path.join(app, "Contents", "Developer");
+  fs.mkdirSync(path.join(developer, "usr", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(app, "Contents", "Info.plist"), "<plist/>");
+  fs.writeFileSync(path.join(developer, "usr", "bin", "xcodebuild"), "");
+  if (viewer === "device-hub") fs.mkdirSync(path.join(app, "Contents", "Applications", "DeviceHub.app"), { recursive: true });
+  if (viewer === "simulator") fs.mkdirSync(path.join(developer, "Applications", "Simulator.app"), { recursive: true });
+  return { app, developer };
+}
+
+test("Xcode 27 Device Hub replaces legacy Simulator without causing Xcode-missing", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "xcode-discovery-"));
+  try {
+    const modern = fakeXcode(root, "Xcode-27.2.app", "device-hub");
+    const calls = [];
+    const ios = new IosSimulator({
+      platform: "darwin", applicationsDirs: [root],
+      run: async (cmd, args, opts) => {
+        calls.push({ cmd, args, opts });
+        if (cmd === "/usr/bin/xcode-select") return "/Library/Developer/CommandLineTools";
+        assert.equal(opts.env.DEVELOPER_DIR, modern.developer);
+        if (args.includes("list")) return JSON.stringify(rawCatalog());
+        return "";
+      },
+    });
+    const details = await ios.inspect();
+    assert.equal(details.setupState, "ready");
+    assert.equal(details.viewer, "device-hub");
+    assert.equal(xcodeDeveloper(modern.app), modern.developer);
+    assert.ok(!fs.existsSync(path.join(modern.developer, "Applications/Simulator.app")));
+    const tool = await ios.tools();
+    const result = await ios.openViewer(tool, uuid);
+    assert.deepEqual(result, { viewer: "device-hub", viewerOpened: true });
+    assert.deepEqual(calls.at(-1).args, ["-a", path.join(modern.app, "Contents/Applications/DeviceHub.app"), "devices://device/open?id=" + uuid]);
+    assert.equal(calls.some(c => c.cmd === "sudo" || c.args.includes("--switch")), false);
+
+    const legacy = fakeXcode(root, "Xcode.app", "simulator");
+    assert.equal(simulatorViewer(legacy.developer).kind, "simulator");
+    // Active full Xcode is preferred to another installed version.
+    const preferred = new IosSimulator({ platform: "darwin", applicationsDirs: [root],
+      run: async () => modern.developer });
+    assert.equal(await preferred.developer(), modern.developer);
+
+    const incomplete = fakeXcode(root, "Xcode-initial.app", null);
+    assert.equal(xcodeDeveloper(incomplete.developer), incomplete.developer);
+    assert.equal(simulatorViewer(incomplete.developer), null);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Device Hub deep-link failure falls back to opening viewer, and manual guidance is returned", async () => {
+  const calls = [];
+  const ios = new IosSimulator({ platform: "darwin", run: async (_cmd, args) => {
+    calls.push(args);
+    if (args.length > 2) throw Error("cannot open URL");
+    return "";
+  } });
+  assert.deepEqual(await ios.openViewer({ viewer: { kind: "device-hub", file: "/DeviceHub.app" }, env: {} }, uuid),
+    { viewer: "device-hub", viewerOpened: false });
+  assert.deepEqual(calls[1], ["-a", "/DeviceHub.app"]);
+  assert.deepEqual(await ios.openViewer({ viewer: { kind: "simulator", file: "/Simulator.app" }, env: {} }, uuid),
+    { viewer: "simulator", viewerOpened: true });
+  assert.deepEqual(calls[2], ["-a", "/Simulator.app"]);
+  await assert.rejects(ios.openViewer({viewer: null}, "booted"), /invalide/);
 });
 
 test("setup diagnostics distinguish empty catalogue, failed catalogue and ready simulator", async () => {
@@ -146,10 +210,11 @@ test("Xcode only accepts identified schemes and a simulator app inside derived o
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 
-function fixture({ web = false, failLaunch = false, failBuild = false } = {}) {
+function fixture({ web = false, failLaunch = false, failBuild = false, viewer = "device-hub" } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-run-"));
   const source = path.join(root,"source"); fs.mkdirSync(source);
   const tmp = path.join(root,"temp"); fs.mkdirSync(tmp);
+  const xcode = fakeXcode(root, "Xcode.app", viewer);
   const data = rawCatalog();
   let activeId = uuid;
   const calls = [];
@@ -157,7 +222,7 @@ function fixture({ web = false, failLaunch = false, failBuild = false } = {}) {
   else fs.mkdirSync(path.join(source,"ios/App/App.xcodeproj"),{recursive:true});
   fs.writeFileSync(path.join(source,"original.txt"),"untouched");
   const emulator = new IosSimulator({
-    platform:"darwin", findDeveloper:() => "/Xcode", tempRoot:tmp, capacitorVersion:"8.5.0",
+    platform:"darwin", findDeveloper:() => xcode.developer, tempRoot:tmp, capacitorVersion:"8.5.0",
     analyze:() => ({ packageManager:"npm",webDir:"dist" }),
     run: async (cmd,args,opts) => {
       calls.push({cmd,args,cwd:opts?.cwd});
@@ -221,7 +286,12 @@ test("native simulator build uses an isolated Debug target and verifies actual l
   const f = fixture();
   try {
     const result = await f.start({kind:"existing",id:uuid});
-    assert.deepEqual(result,{ deviceName:"Mon iPhone",runtime:"iOS 18.5",bundleId:"com.example.demo"});
+    assert.deepEqual(result,{ deviceName:"Mon iPhone",runtime:"iOS 18.5",bundleId:"com.example.demo",viewer:"device-hub",viewerOpened:true});
+    const boot = f.calls.findIndex(c => c.args.includes("bootstatus"));
+    const launch = f.calls.findIndex(c => c.args[1] === "launch");
+    const open = f.calls.findIndex(c => c.cmd === "/usr/bin/open");
+    assert.ok(boot >= 0 && boot < launch && launch < open, "Device Hub must open after boot and app launch");
+    assert.match(f.calls[open].args.at(-1), /devices:\/\/device\/open\?id=/);
     assert.equal(fs.readFileSync(path.join(f.source,"original.txt"),"utf8"),"untouched");
     assert.deepEqual(fs.readdirSync(f.tmp),[]);
     assert.equal(f.calls.some(c => c.args.includes("archive") || c.args.includes("erase") || c.args.includes("uninstall")),false);

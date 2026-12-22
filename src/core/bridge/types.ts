@@ -421,8 +421,11 @@ export type IosSetupState =
   | "unsupported" | "xcode-missing" | "xcode-setup" | "catalog-error"
   | "runtime-missing" | "catalog-empty" | "ready";
 
+export type IosSimulatorViewer = "device-hub" | "simulator" | "manual";
+
 export interface IosSimCatalog {
   setupState: IosSetupState;
+  viewer?: IosSimulatorViewer;
   ready: boolean;
   canDownload: boolean;
   hint?: string;
@@ -434,7 +437,7 @@ export type IosTestSelection =
   | { kind: "existing"; id: string }
   | { kind: "profile"; id: string; runtimeId: string };
 export type IosTestResult = { cancelled: true } |
-  { cancelled: false; deviceName: string; runtime: string; bundleId: string };
+  { cancelled: false; deviceName: string; runtime: string; bundleId: string; viewer?: IosSimulatorViewer; viewerOpened?: boolean };
 
 export interface SystemBridge {
   readonly runtime: "electron" | "web";

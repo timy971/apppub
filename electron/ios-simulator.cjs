@@ -173,25 +173,66 @@ function packageCommand(manager, action, packages = []) {
   return [manager, ["run", "build"]];
 }
 
+// Xcode 27 ships Device Hub outside Developer/Applications. Do not equate
+// presence of the legacy Simulator.app with a full Xcode installation.
+function xcodeDeveloper(candidate) {
+  if (typeof candidate !== "string" || !path.isAbsolute(candidate)) return null;
+  try {
+    const directory = fs.realpathSync(candidate.endsWith(".app") ? path.join(candidate, "Contents", "Developer") : candidate);
+    const contents = path.dirname(directory);
+    if (path.basename(directory) !== "Developer" || path.basename(contents) !== "Contents" ||
+        !path.basename(path.dirname(contents)).endsWith(".app")) return null;
+    if (!fs.statSync(path.join(contents, "Info.plist")).isFile() ||
+        !fs.statSync(path.join(directory, "usr", "bin", "xcodebuild")).isFile()) return null;
+    return directory;
+  } catch { return null; }
+}
+
+function simulatorViewer(developer) {
+  const candidates = [
+    { kind: "device-hub", file: path.join(developer, "..", "Applications", "DeviceHub.app") },
+    { kind: "device-hub", file: path.join(developer, "Applications", "DeviceHub.app") },
+    { kind: "simulator", file: path.join(developer, "Applications", "Simulator.app") },
+    { kind: "simulator", file: path.join(developer, "..", "Applications", "Simulator.app") },
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate.file).isDirectory()) return candidate;
+    } catch { /* Not present in this Xcode release. */ }
+  }
+  return null;
+}
+
 function setupError(setupState, message) {
   return Object.assign(new Error(message), { setupState });
 }
 
 class IosSimulator {
-  constructor({ platform = process.platform, run = execute, tempRoot = os.tmpdir(), analyze, capacitorVersion, findDeveloper } = {}) {
+  constructor({ platform = process.platform, run = execute, tempRoot = os.tmpdir(), analyze, capacitorVersion, findDeveloper, applicationsDirs = ["/Applications", path.join(os.homedir(), "Applications")] } = {}) {
     this.platform = platform; this.run = run; this.tempRoot = tempRoot;
     this.analyze = analyze; this.capacitorVersion = capacitorVersion; this.findDeveloper = findDeveloper;
+    this.applicationsDirs = applicationsDirs;
   }
   async developer() {
     if (this.platform !== "darwin") throw setupError("unsupported", "Le simulateur iOS est disponible uniquement sur macOS.");
     if (this.findDeveloper) return this.findDeveloper();
     let selected = "";
     try { selected = (await this.run("/usr/bin/xcode-select", ["-p"], { timeout: 10000 })).trim(); } catch {}
-    for (const candidate of [selected, "/Applications/Xcode.app/Contents/Developer"]) {
-      if (path.isAbsolute(candidate) && fs.existsSync(path.join(candidate, "usr/bin/xcodebuild")) &&
-          fs.existsSync(path.join(candidate, "Applications/Simulator.app"))) return fs.realpathSync(candidate);
+    const active = xcodeDeveloper(selected);
+    if (active) return active;
+    // xcode-select may still point at CommandLineTools. Use a full Xcode
+    // locally, without sudo or changing the system's active developer directory.
+    for (const directory of this.applicationsDirs) {
+      const standard = xcodeDeveloper(path.join(directory, "Xcode.app"));
+      if (standard) return standard;
+      let entries = [];
+      try { entries = fs.readdirSync(directory).filter(name => /^Xcode[^/]*\.app$/i.test(name)).sort(); } catch {}
+      for (const name of entries) {
+        const candidate = xcodeDeveloper(path.join(directory, name));
+        if (candidate) return candidate;
+      }
     }
-    throw setupError("xcode-missing", "Installez Xcode depuis le Mac App Store, puis ouvrez-le une première fois. Les Command Line Tools seules ne suffisent pas.");
+    throw setupError("xcode-missing", "Xcode complet introuvable. Vérifiez sa présence dans Applications, puis Xcode → Settings → Locations → Command Line Tools, et actualisez.");
   }
   async tools() {
     const developer = await this.developer();
@@ -199,7 +240,8 @@ class IosSimulator {
     const xcode = path.join(developer, "usr/bin/xcodebuild");
     try { await this.run(xcode, ["-checkFirstLaunchStatus"], { env, timeout: 20000 }); }
     catch { throw setupError("xcode-setup", "Ouvrez Xcode, acceptez sa licence et terminez l'installation des composants initiaux."); }
-    return { developer, env, xcode, sim: (args, timeout = 120000) => this.run("/usr/bin/xcrun", ["simctl", ...args], { env, timeout }) };
+    return { developer, env, xcode, viewer: simulatorViewer(developer),
+      sim: (args, timeout = 120000) => this.run("/usr/bin/xcrun", ["simctl", ...args], { env, timeout }) };
   }
   async catalog(t) { return parseCatalog(await t.sim(["list", "-j"], 30000)); }
   async inspect() {
@@ -208,7 +250,7 @@ class IosSimulator {
       const catalog = await this.catalog(tools);
       const ready = catalog.runtimes.length > 0 && (catalog.devices.length + catalog.profiles.length > 0);
       const setupState = ready ? "ready" : catalog.runtimes.length ? "catalog-empty" : "runtime-missing";
-      return { ready, canDownload: true, setupState, ...catalog,
+      return { ready, canDownload: true, setupState, viewer: tools.viewer?.kind ?? "manual", ...catalog,
         hint: ready ? undefined : setupState === "runtime-missing"
           ? "Aucune version iOS n'est installée. Cliquez sur Installer le simulateur iOS."
           : "Aucun iPhone ou iPad compatible détecté. Vérifiez les composants iOS de Xcode, puis actualisez." };
@@ -251,10 +293,31 @@ class IosSimulator {
     if (device.state !== "Booted") {
       progress("Démarrage du simulateur Apple…");
       if (device.state !== "Booting") await t.sim(["boot", id], 60000);
-      await t.sim(["bootstatus", id, "-b"], 240000);
     }
-    await this.run("/usr/bin/open", ["-a", path.join(t.developer, "Applications/Simulator.app"), "--args", "-CurrentDeviceUDID", id], { env: t.env, timeout: 20000 });
+    await t.sim(["bootstatus", id, "-b"], 240000);
     return { id, name: device.name, runtime: refreshed.runtimes.find(r => r.id === device.runtimeId).name };
+  }
+  async openViewer(t, id) {
+    if (!UUID.test(id)) throw new Error("Identifiant de simulateur invalide.");
+    const viewer = t.viewer;
+    if (!viewer) return { viewer: "manual", viewerOpened: false };
+    const open = args => this.run("/usr/bin/open", args, { env: t.env, timeout: 20000 });
+    if (viewer.kind === "device-hub") {
+      // Device Hub must receive the link AFTER the simulated device is booted.
+      try {
+        await open(["-a", viewer.file, "devices://device/open?id=" + id]);
+        return { viewer: viewer.kind, viewerOpened: true };
+      } catch {
+        try { await open(["-a", viewer.file]); } catch {}
+        return { viewer: viewer.kind, viewerOpened: false };
+      }
+    }
+    try {
+      // No legacy -CurrentDeviceUDID argument on an already booted device:
+      // some releases display an erroneous duplicate-boot dialog.
+      await open(["-a", viewer.file]);
+      return { viewer: viewer.kind, viewerOpened: true };
+    } catch { return { viewer: viewer.kind, viewerOpened: false }; }
   }
   async prepareSource(project, copy, t, progress) {
     const pkgFile = path.join(copy, "package.json");
@@ -334,8 +397,10 @@ class IosSimulator {
       await t.sim(["install", device.id, app], 180000);
       const launched = await t.sim(["launch", device.id, bundle], 60000);
       if (!launched.trim().startsWith(bundle + ":") || !/:[ \t]*\d+\s*$/.test(launched)) throw new Error("L'application est installée, mais son lancement n'a pas pu être confirmé.");
-      return { deviceName: device.name, runtime: device.runtime, bundleId: bundle };
+      progress("Ouverture de la fenêtre du simulateur Apple…");
+      const viewer = await this.openViewer(t, device.id);
+      return { deviceName: device.name, runtime: device.runtime, bundleId: bundle, ...viewer };
     } finally { await fs.promises.rm(directory, { recursive: true, force: true }); }
   }
 }
-module.exports = { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId };
+module.exports = { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer };
