@@ -167,6 +167,9 @@ contextBridge.exposeInMainWorld("appPublisher", {
     status: () => inv("ios-test:status"),
     download: (projectId) => inv("ios-test:download", projectId),
     run: (args) => inv("ios-test:run", args),
+    history: (projectId) => inv("ios-test:history", projectId),
+    control: (args) => inv("ios-test:control", args),
+    revealCapture: (args) => inv("ios-test:reveal-capture", args),
   },
 
   androidTest: {

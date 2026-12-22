@@ -126,6 +126,9 @@ export const electronBridge: SystemBridge = {
     status: () => ensure().iosTest.status(),
     download: (projectId) => ensure().iosTest.download(projectId),
     run: (args) => ensure().iosTest.run(args),
+    history: (projectId) => ensure().iosTest.history(projectId),
+    control: (args) => ensure().iosTest.control(args),
+    revealCapture: (args) => ensure().iosTest.revealCapture(args),
   },
 
   androidTest: {

@@ -337,6 +337,9 @@ export const webBridge: SystemBridge = {
     async status() { return null; },
     async download() { throw new Error("Le téléchargement iOS est indisponible dans l’aperçu Web."); },
     async run() { throw new Error("Le test iOS est indisponible dans l’aperçu Web."); },
+    async history() { return []; },
+    async control() { throw new Error("Le laboratoire iOS est indisponible dans l’aperçu Web."); },
+    async revealCapture() { throw new Error("Les captures iOS sont indisponibles dans l’aperçu Web."); },
   },
 
   androidTest: {

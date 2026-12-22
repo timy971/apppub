@@ -436,8 +436,29 @@ export interface IosSimCatalog {
 export type IosTestSelection =
   | { kind: "existing"; id: string }
   | { kind: "profile"; id: string; runtimeId: string };
+export type IosTestAction = "capture" | "crashes" | "open-viewer" | "checklist" | "finish";
+export interface IosTestReport {
+  id: string;
+  projectId: string;
+  deviceName: string;
+  runtime: string;
+  bundleId: string;
+  versionName: string | null;
+  buildNumber: string | null;
+  viewer: IosSimulatorViewer;
+  viewerOpened: boolean;
+  lockReconciled: boolean;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  active: boolean;
+  deviceBound: boolean;
+  checklist: AndroidTestChecklist;
+  screenshots: { id: string; createdAt: string }[];
+  crashCheck: { signals: number; checkedAt: string; windowSeconds: number; limited: boolean } | null;
+}
 export type IosTestResult = { cancelled: true } |
-  { cancelled: false; deviceName: string; runtime: string; bundleId: string; viewer?: IosSimulatorViewer; viewerOpened?: boolean; lockReconciled?: boolean };
+  { cancelled: false; deviceName: string; runtime: string; bundleId: string; viewer?: IosSimulatorViewer; viewerOpened?: boolean; lockReconciled?: boolean; report: IosTestReport };
 
 export interface SystemBridge {
   readonly runtime: "electron" | "web";
@@ -555,6 +576,9 @@ export interface SystemBridge {
     status(): Promise<{ projectId: string; stage: string } | null>;
     download(projectId: string): Promise<{ cancelled: boolean }>;
     run(args: { projectId: string; selection: IosTestSelection }): Promise<IosTestResult>;
+    history(projectId: string): Promise<IosTestReport[]>;
+    control(args: { projectId: string; sessionId: string; action: IosTestAction; checklist?: AndroidTestChecklist }): Promise<IosTestReport>;
+    revealCapture(args: { projectId: string; sessionId: string; screenshotId: string }): Promise<void>;
   };
 
   androidTest: {

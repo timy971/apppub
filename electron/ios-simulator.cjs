@@ -325,6 +325,21 @@ class IosSimulator {
     await t.sim(["bootstatus", id, "-b"], 240000);
     return { id, name: device.name, runtime: refreshed.runtimes.find(r => r.id === device.runtimeId).name };
   }
+  async appIdentity(t, id, bundle) {
+    if (!UUID.test(id) || !BUNDLE.test(bundle)) throw new Error("Identité du simulateur invalide.");
+    try {
+      const container = (await t.sim(["get_app_container", id, bundle, "app"], 20000)).trim();
+      if (!path.isAbsolute(container) || !container.endsWith(".app")) return null;
+      const real = fs.realpathSync(container);
+      const parts = real.split(path.sep);
+      const device = parts.findIndex((part, index) => part === "Devices" && parts[index + 1]?.toLowerCase() === id.toLowerCase());
+      if (device < 0 || parts.slice(device + 2, device + 6).join("/") !== "data/Containers/Bundle/Application") return null;
+      const plist = path.join(real, "Info.plist");
+      const stat = fs.lstatSync(plist);
+      if (!stat.isFile()) return null;
+      return { path: real, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch { return null; }
+  }
   async openViewer(t, id) {
     if (!UUID.test(id)) throw new Error("Identifiant de simulateur invalide.");
     const viewer = t.viewer;
@@ -433,11 +448,20 @@ class IosSimulator {
       const latest = await this.catalog(t);
       if (!latest.devices.some(d => d.id === device.id && d.state === "Booted")) throw new Error("Le simulateur a été arrêté. Relancez le test.");
       await t.sim(["install", device.id, app], 180000);
+      const launchedAt = new Date().toISOString();
       const launched = await t.sim(["launch", device.id, bundle], 60000);
       if (!launched.trim().startsWith(bundle + ":") || !/:[ \t]*\d+\s*$/.test(launched)) throw new Error("L'application est installée, mais son lancement n'a pas pu être confirmé.");
       progress("Ouverture de la fenêtre du simulateur Apple…");
       const viewer = await this.openViewer(t, device.id);
-      return { deviceName: device.name, runtime: device.runtime, bundleId: bundle, ...viewer,
+      const installIdentity = await this.appIdentity(t, device.id, bundle);
+      const readVersion = async key => {
+        try {
+          const value = (await this.run("/usr/bin/plutil", ["-extract", key, "raw", "-o", "-", inside(app, path.join(app, "Info.plist"))], { env: t.env, timeout: 10000 })).trim();
+          return /^\d+(?:\.\d+){0,3}$/.test(value) ? value : null;
+        } catch { return null; }
+      };
+      const [versionName, buildNumber] = await Promise.all([readVersion("CFBundleShortVersionString"), readVersion("CFBundleVersion")]);
+      return { deviceName: device.name, runtime: device.runtime, bundleId: bundle, ...viewer, deviceId: device.id, launchedAt, installIdentity, versionName, buildNumber,
         ...(preparation?.lockReconciled ? { lockReconciled: true } : {}) };
     } finally { await fs.promises.rm(directory, { recursive: true, force: true }); }
   }

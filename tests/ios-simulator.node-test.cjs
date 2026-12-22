@@ -251,6 +251,12 @@ function fixture({ web = false, failLaunch = false, failBuild = false, viewer = 
         if(args[1] === "boot") data.devices[runtime].find(d => d.udid === activeId).state = "Booted";
         if(args[1] === "install") assert.ok(fs.existsSync(args[3]));
         if(args[1] === "launch") return failLaunch ? "unconfirmed" : "com.example.demo: 123";
+        if(args[1] === "get_app_container") {
+          const installed = path.join(root, "Devices", activeId, "data/Containers/Bundle/Application", "app-id", "Demo.app");
+          fs.mkdirSync(installed, { recursive: true });
+          fs.writeFileSync(path.join(installed, "Info.plist"), "<plist/>");
+          return installed;
+        }
         return "";
       }
       if(cmd === "npm") {
@@ -292,7 +298,7 @@ function fixture({ web = false, failLaunch = false, failBuild = false, viewer = 
           PRODUCT_TYPE:"com.apple.product-type.application",PLATFORM_NAME:"iphonesimulator",TARGET_BUILD_DIR:derived,FULL_PRODUCT_NAME:"App.app",
         }}]);
       }
-      if(cmd === "/usr/bin/plutil") return "com.example.demo";
+      if(cmd === "/usr/bin/plutil") return args[1] === "CFBundleShortVersionString" ? "1.2.3" : args[1] === "CFBundleVersion" ? "42" : "com.example.demo";
       if(cmd === "/usr/bin/open") return "";
       throw Error("Unknown command "+cmd+" "+args.join(" "));
     }
@@ -304,7 +310,11 @@ test("native simulator build uses an isolated Debug target and verifies actual l
   const f = fixture();
   try {
     const result = await f.start({kind:"existing",id:uuid});
-    assert.deepEqual(result,{ deviceName:"Mon iPhone",runtime:"iOS 18.5",bundleId:"com.example.demo",viewer:"device-hub",viewerOpened:true});
+    const { deviceId, launchedAt, installIdentity, ...visible } = result;
+    assert.deepEqual(visible,{ deviceName:"Mon iPhone",runtime:"iOS 18.5",bundleId:"com.example.demo",viewer:"device-hub",viewerOpened:true,versionName:"1.2.3",buildNumber:"42"});
+    assert.equal(deviceId, uuid);
+    assert.ok(Number.isFinite(Date.parse(launchedAt)));
+    assert.ok(installIdentity.path.endsWith("Demo.app"));
     const boot = f.calls.findIndex(c => c.args.includes("bootstatus"));
     const launch = f.calls.findIndex(c => c.args[1] === "launch");
     const open = f.calls.findIndex(c => c.cmd === "/usr/bin/open");

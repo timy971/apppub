@@ -1,12 +1,20 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, Copy, Download, Loader2, RefreshCw, Smartphone } from "lucide-react";
+import { CheckCircle2, Copy, Download, Loader2, RefreshCw, Smartphone, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { bridge } from "@/core/bridge";
-import type { IosSimCatalog, IosTestResult, IosTestSelection } from "@/core/bridge/types";
+import type { IosSimCatalog, IosTestReport, IosTestSelection } from "@/core/bridge/types";
 import type { Project } from "@/core/types";
+import { IosTestLabPanel, IosTestHistory } from "./ios-test-lab";
 import { IosTestPrerequisites } from "./ios-test-prerequisites";
 
+const favoriteKey = "apppublisher.ios-device-favorites";
+function loadFavorites(): string[] {
+  try {
+    const value: unknown = JSON.parse(window.localStorage.getItem(favoriteKey) || "[]");
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  } catch { return []; }
+}
 const field = "w-full rounded-md border bg-background px-3 py-2 text-sm";
 function errorText(error: unknown) {
   return error instanceof Error ? error.message.replace(/^Error invoking remote method ['"]ios-test:[^'"]+['"]:\s*(?:Error:\s*)?/, "") : "Le simulateur iOS n'a pas pu être préparé.";
@@ -26,16 +34,31 @@ export function IosTestCard({ project, building, onBusyChange }: {
   const [stage, setStage] = useState("");
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const [result, setResult] = useState<Extract<IosTestResult, { cancelled: false }> | null>(null);
 
+  const [favorites, setFavorites] = useState(loadFavorites);
+  const [reports, setReports] = useState<IosTestReport[]>([]);
+  const [labBusy, setLabBusy] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const activeReport = reports.find(report => report.active);
+  function updateReport(report: IosTestReport) {
+    setReports(previous => [report, ...previous.filter(r => r.id !== report.id).map(r => ({ ...r, active: false }))].sort((a, b) => b.startedAt.localeCompare(a.startedAt)));
+  }
   // The main process owns the operation: navigation doesn't re-enable a second test.
   useEffect(() => {
     if (bridge().runtime !== "electron") return;
     let live = true;
+    let previousBusy: boolean | undefined;
     const poll = () => {
       void bridge().iosTest.status().then(status => {
         if (!live) return;
-        setNativeBusy(Boolean(status));
+        const native = Boolean(status);
+        setNativeBusy(native);
+        if (!native && previousBusy !== false) {
+          void bridge().iosTest.history(project.id).then(next => {
+            if (live) { setReports(next); setHistoryError(""); }
+          }).catch(reason => { if (live) setHistoryError(errorText(reason)); });
+        }
+        previousBusy = native;
         if (status) setStage(status.projectId === project.id ? status.stage : "Un test iOS est en cours pour un autre projet.");
       }).catch(() => { /* Keep current progress. */ });
     };
@@ -43,7 +66,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
     const timer = window.setInterval(poll, 1500);
     return () => { live = false; window.clearInterval(timer); };
   }, [project.id]);
-  useEffect(() => { onBusyChange(busy || nativeBusy); }, [busy, nativeBusy, onBusyChange]);
+  useEffect(() => { onBusyChange(busy || nativeBusy || labBusy); }, [busy, nativeBusy, labBusy, onBusyChange]);
 
   async function openGuide(url: string) {
     try {
@@ -84,7 +107,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
     finally { setLoading(false); }
   }
   async function download() {
-    if (busy || nativeBusy || building || loading) return;
+    if (busy || nativeBusy || labBusy || activeReport || building || loading) return;
     setBusy(true); setError(""); setStage("Préparation du téléchargement…");
     try {
       if (!(await bridge().iosTest.download(project.id)).cancelled) await refresh();
@@ -99,18 +122,27 @@ export function IosTestCard({ project, building, onBusyChange }: {
       value: "profile:" + profile.id, name: profile.name, family: profile.family, existing: false, state: "",
     })),
   ];
-  const filtered = choices.filter(choice => (family === "all" || choice.family === family) &&
+  const isFavorite = (value: string) => favorites.includes(runtime + "|" + value);
+  const filtered = choices.filter(choice => (family === "all" || choice.family === family || (family === "favorites" && isFavorite(choice.value))) &&
     choice.name.toLocaleLowerCase().includes(query.toLocaleLowerCase().trim()));
   const selected = choices.find(choice => choice.value === selection);
-  const disabled = busy || nativeBusy || loading || building;
+  function toggleFavorite() {
+    if (!selected) return;
+    const key = runtime + "|" + selected.value;
+    const next = isFavorite(selected.value) ? favorites.filter(item => item !== key) : [...favorites, key];
+    setFavorites(next);
+    try { window.localStorage.setItem(favoriteKey, JSON.stringify(next)); }
+    catch { setError("Impossible d’enregistrer les favoris sur ce Mac."); }
+  }
+  const disabled = busy || nativeBusy || labBusy || loading || building;
   async function run() {
-    if (disabled || !selected || !catalog?.ready) return;
+    if (disabled || activeReport || !selected || !catalog?.ready) return;
     const id = selected.value.slice(selected.value.indexOf(":") + 1);
     const target: IosTestSelection = selected.existing ? { kind: "existing", id } : { kind: "profile", id, runtimeId: runtime };
-    setBusy(true); setError(""); setResult(null); setStage("Préparation du test iOS…");
+    setBusy(true); setError(""); setStage("Préparation du test iOS…");
     try {
       const next = await bridge().iosTest.run({ projectId: project.id, selection: target });
-      if (!next.cancelled) setResult(next);
+      if (!next.cancelled) updateReport(next.report);
     } catch (reason) { setError(errorText(reason)); }
     finally { setBusy(false); }
   }
@@ -125,6 +157,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
       </div>
       {bridge().runtime !== "electron" ? <p className="mt-4 text-sm text-muted-foreground">Disponible dans AppPublisher installé sur macOS.</p> : (
         <div className="mt-4 space-y-3">
+          {activeReport && <IosTestLabPanel key={activeReport.id} report={activeReport} disabled={busy || nativeBusy || building} onUpdated={updateReport} onBusyChange={setLabBusy} />}
           <IosTestPrerequisites state={catalog?.setupState} project={project} onOpenLink={(url) => void openGuide(url)} />
           {!catalog && <Button disabled={disabled} onClick={() => void refresh()}>
             {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
@@ -147,7 +180,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
               <div className="grid gap-2 sm:grid-cols-2">
                 <input className={field} aria-label="Rechercher un modèle Apple" placeholder="Rechercher un modèle…" value={query} onChange={event => setQuery(event.target.value)} disabled={disabled} />
                 <select className={field} aria-label="Type d’appareil Apple" value={family} onChange={event => setFamily(event.target.value)} disabled={disabled}>
-                  <option value="all">Tous les modèles</option><option value="iphone">iPhones</option><option value="ipad">iPads</option>
+                  <option value="all">Tous les modèles</option><option value="iphone">iPhones</option><option value="ipad">iPads</option><option value="favorites">Favoris ★</option>
                 </select>
               </div>
               <label className="block space-y-1 text-sm font-medium">
@@ -156,35 +189,28 @@ export function IosTestCard({ project, building, onBusyChange }: {
                   <option value="">Choisir un appareil</option>
                   {selected && !filtered.some(c => c.value === selection) && <option value={selection}>{selected.name} (sélection actuelle)</option>}
                   {filtered.some(c => c.existing) && <optgroup label="Appareils déjà créés">
-                    {filtered.filter(c => c.existing).map(c => <option key={c.value} value={c.value}>{c.name}{c.state === "Booted" ? " · démarré" : ""}</option>)}
+                    {filtered.filter(c => c.existing).map(c => <option key={c.value} value={c.value}>{isFavorite(c.value) ? "★ " : ""}{c.name}{c.state === "Booted" ? " · démarré" : ""}</option>)}
                   </optgroup>}
                   {filtered.some(c => !c.existing) && <optgroup label="Créer ou réutiliser un modèle">
-                    {filtered.filter(c => !c.existing).map(c => <option key={c.value} value={c.value}>{c.name}</option>)}
+                    {filtered.filter(c => !c.existing).map(c => <option key={c.value} value={c.value}>{isFavorite(c.value) ? "★ " : ""}{c.name}</option>)}
                   </optgroup>}
                 </select>
               </label>
+              {selected && <Button variant="outline" size="sm" disabled={disabled} onClick={toggleFavorite}><Star className={"h-4 w-4 " + (isFavorite(selected.value) ? "fill-current" : "")} /> {isFavorite(selected.value) ? "Retirer des favoris" : "Ajouter aux favoris"}</Button>}
               {!filtered.length && <p className="text-xs text-muted-foreground">{choices.length ? "Aucun modèle compatible ne correspond à ces filtres." : "Aucun modèle disponible pour cette version d’iOS : choisissez une autre version ou installez un simulateur depuis Xcode."}</p>}
             </div>}
             <div className="flex flex-wrap gap-2">
-              {catalog.ready && <Button disabled={disabled || !selected} onClick={() => void run()}><Smartphone className="h-4 w-4" /> Compiler, installer et ouvrir</Button>}
+              {catalog.ready && <Button disabled={disabled || Boolean(activeReport) || !selected} onClick={() => void run()}><Smartphone className="h-4 w-4" /> Compiler, installer et ouvrir</Button>}
               <Button variant="outline" disabled={disabled} onClick={() => void refresh()}><RefreshCw className={loading ? "h-4 w-4 animate-spin" : "h-4 w-4"} /> Actualiser</Button>
-              {catalog.canDownload && <Button variant="outline" disabled={disabled} onClick={() => void download()}><Download className="h-4 w-4" /> {catalog.ready ? "Télécharger l’iOS proposé par Xcode" : "Installer le simulateur iOS"}</Button>}
+              {catalog.canDownload && <Button variant="outline" disabled={disabled || Boolean(activeReport)} onClick={() => void download()}><Download className="h-4 w-4" /> {catalog.ready ? "Télécharger l’iOS proposé par Xcode" : "Installer le simulateur iOS"}</Button>}
               <Button variant="outline" disabled={loading} onClick={() => void copyDiagnostic()}>{copied ? <CheckCircle2 className="h-4 w-4" /> : <Copy className="h-4 w-4" />}{copied ? "Diagnostic copié" : "Copier le diagnostic"}</Button>
             </div>
           </>}
           {(busy || nativeBusy) && <p className="rounded-lg bg-muted p-3 text-sm" role="status" aria-live="polite"><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />{stage || "Préparation…"} Gardez AppPublisher ouvert.</p>}
           {error && <p className="rounded-lg border border-danger/40 p-3 text-sm break-words whitespace-pre-wrap" role="alert">{error}</p>}
-          {result && <div className="rounded-lg border border-success/40 p-3 text-sm" role="status">
-            <p className="flex items-center gap-2 font-medium"><CheckCircle2 className="h-4 w-4 text-success" /> Application lancée sur {result.deviceName}</p>
-            <p className="mt-1 text-muted-foreground">{result.runtime} · {result.bundleId}</p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {result.viewerOpened === false
-                ? "Si la fenêtre ne s’affiche pas, ouvrez Xcode → Open Developer Tool → Device Hub (ou Simulator) et sélectionnez l’appareil indiqué."
-                : `Vous pouvez tester l’application dans ${result.viewer === "device-hub" ? "Device Hub" : "Simulator"}. Si nécessaire, sélectionnez l’appareil indiqué.`}
-              {" "}Le lancement ne valide pas ses fonctionnalités.
-            </p>
-            {result.lockReconciled && <p className="mt-2 text-xs text-muted-foreground" role="status">Le fichier de dépendances npm était désynchronisé. Il a été recalculé dans la copie de test uniquement ; le projet d’origine est inchangé. Le test utilise ces dépendances résolues, pas nécessairement les versions exactes de l’ancien fichier de verrouillage.</p>}
-          </div>}
+          {historyError && <p className="text-sm" role="alert">Historique iOS : {historyError}</p>}
+          <IosTestHistory reports={reports} />
+          {activeReport && <p className="text-xs text-muted-foreground">Terminez la session en cours pour lancer un nouveau test iOS.</p>}
           <p className="text-xs text-muted-foreground">Build Debug local dans une copie temporaire. Pas de publication ni de signature de distribution. Testez aussi les fonctions matérielles sur un vrai iPhone.</p>
         </div>
       )}

@@ -89,6 +89,7 @@ const { AndroidEmulator } = require("./android-emulator.cjs");
 const { commandToolsArchive, findCommandTools, installCommandTools } = require("./android-command-tools.cjs");
 const { AndroidTestLab } = require("./android-test-lab.cjs");
 const { IosSimulator } = require("./ios-simulator.cjs");
+const { IosTestLab } = require("./ios-test-lab.cjs");
 const { MacUpdateManager } = require("./update-manager.cjs");
 const { autoUpdater } = require("electron-updater");
 
@@ -2579,6 +2580,12 @@ const iosSimulator = new IosSimulator({
   capacitorVersion: CERTIFIED_CAPACITOR_VERSION,
 });
 
+const iosTestLab = new IosTestLab({
+  emulator: iosSimulator,
+  root: path.join(app.getPath("userData"), "ios-test-reports"),
+  reveal: file => shell.showItemInFolder(file),
+});
+
 function requireIosTestProject(id) {
   const stored = durableStore.get("projects");
   const project = typeof id === "string" && stored.ok && Array.isArray(stored.value)
@@ -2588,7 +2595,7 @@ function requireIosTestProject(id) {
   return { project, source };
 }
 function assertIosTestIdle() {
-  if (iosTestProgress || androidTestProgress || androidTestLab.busy) {
+  if (iosTestProgress || androidTestProgress || androidTestLab.busy || iosTestLab.busy) {
     throw new Error("Un autre test ou téléchargement est déjà en cours.");
   }
 }
@@ -2631,12 +2638,35 @@ ipcMain.handle("ios-test:run", async (_event, args) => {
     if (!await ensureProjectTrusted(source, trustStore, confirmProjectTrust)) return { cancelled: true };
     const result = await iosSimulator.test({ project, source, selection: args.selection,
       progress: stage => { iosTestProgress = { projectId, stage }; } });
-    return { cancelled: false, ...result };
+    const { deviceId, launchedAt, installIdentity, ...visible } = result;
+    try {
+      return { cancelled: false, ...visible, report: iosTestLab.begin({ ...visible, deviceId, launchedAt, installIdentity, projectId }) };
+    } catch (error) {
+      throw new Error("L’application a été lancée sur le simulateur, mais le rapport local n’a pas pu être enregistré : " + (error?.message ?? String(error)));
+    }
   } catch (error) {
     throw new Error(redactSensitiveText(error?.message ?? String(error), [...knownSecretValues]).slice(-2600));
   } finally { iosTestProgress = null; }
 });
 
+
+
+ipcMain.handle("ios-test:history", (_event, projectId) => {
+  requireIosTestProject(projectId);
+  return iosTestLab.history(projectId);
+});
+ipcMain.handle("ios-test:control", async (_event, args) => {
+  requireIosTestProject(args?.projectId);
+  assertIosTestIdle();
+  iosTestProgress = { projectId: args.projectId, stage: "Action du laboratoire iOS…" };
+  try { return await iosTestLab.control(args); }
+  catch (error) { throw new Error(redactSensitiveText(error?.message ?? String(error), [...knownSecretValues]).slice(-1200)); }
+  finally { iosTestProgress = null; }
+});
+ipcMain.handle("ios-test:reveal-capture", (_event, args) => {
+  requireIosTestProject(args?.projectId);
+  iosTestLab.revealCapture(args.projectId, args.sessionId, args.screenshotId);
+});
 
 ipcMain.handle("android-test:inspect", () => androidEmulator.inspect());
 ipcMain.handle("android-test:status", () => androidTestProgress);
@@ -2649,7 +2679,7 @@ function requireAndroidTestProject(projectId) {
 }
 ipcMain.handle("android-test:install-tools", async (_event, projectId) => {
   requireAndroidTestProject(projectId);
-  if (iosTestProgress || androidTestProgress || androidTestLab.busy) throw new Error("Un test ou une installation est déjà en cours.");
+  if (iosTestProgress || androidTestProgress || androidTestLab.busy || iosTestLab.busy) throw new Error("Un test ou une installation est déjà en cours.");
   const sdk = resolveAndroidSdkPath();
   if (!sdk) throw new Error("Installez d'abord Android Studio et le SDK Android.");
   if (findCommandTools(sdk).avdmanager) return { cancelled: false };
@@ -2678,7 +2708,7 @@ ipcMain.handle("android-test:install-tools", async (_event, projectId) => {
 });
 ipcMain.handle("android-test:list-images", async (_event, projectId) => {
   requireAndroidTestProject(projectId);
-  if (iosTestProgress || androidTestProgress || androidTestLab.busy) throw new Error("Un test ou une installation est déjà en cours.");
+  if (iosTestProgress || androidTestProgress || androidTestLab.busy || iosTestLab.busy) throw new Error("Un test ou une installation est déjà en cours.");
   androidTestProgress = { projectId, stage: "Recherche des versions Android…" };
   try { return await androidEmulator.listImages(); }
   finally { androidTestProgress = null; }
@@ -2689,7 +2719,7 @@ ipcMain.handle("android-test:history", (_event, projectId) => {
 });
 ipcMain.handle("android-test:control", async (_event, args) => {
   requireAndroidTestProject(args?.projectId);
-  if (iosTestProgress || androidTestProgress) throw new Error("Une installation de test est en cours.");
+  if (iosTestProgress || androidTestProgress || iosTestLab.busy) throw new Error("Une installation de test est en cours.");
   try { return await androidTestLab.control(args); }
   catch (error) { throw new Error(redactSensitiveText(error?.message ?? String(error)).slice(-1200)); }
 });
@@ -2698,7 +2728,7 @@ ipcMain.handle("android-test:reveal-capture", (_event, args) => {
   androidTestLab.revealCapture(args.projectId, args.sessionId, args.screenshotId);
 });
 ipcMain.handle("android-test:run", async (_event, args) => {
-  if (iosTestProgress || androidTestProgress || androidTestLab.busy) throw new Error("Un test Android est déjà en cours.");
+  if (iosTestProgress || androidTestProgress || androidTestLab.busy || iosTestLab.busy) throw new Error("Un test Android est déjà en cours.");
   if (typeof args?.projectId !== "string" || typeof args?.recordId !== "string") {
     throw new Error("Sélectionnez un fichier Android enregistré.");
   }
