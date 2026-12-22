@@ -8,6 +8,13 @@ import type { AndroidTestDevices, AndroidTestResult, AndroidTestSelection } from
 import { HistoryService } from "@/core/history/service";
 import type { Project, PublishRecord } from "@/core/types";
 
+function androidTestError(reason: unknown, fallback: string): string {
+  if (!(reason instanceof Error)) return fallback;
+  // Electron prepends the IPC method to native errors. Keep the actual
+  // diagnostic rather than exposing the transport error to the user.
+  return reason.message.replace(/^Error invoking remote method ['"]android-test:[^'"]+['"]:\s*(?:Error:\s*)?/, "") || fallback;
+}
+
 export function AndroidTestCard({
   project,
   revision,
@@ -71,7 +78,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
       });
     } catch (reason) {
       setDevices(null);
-      setError(reason instanceof Error ? reason.message : "Impossible de détecter les appareils virtuels.");
+      setError(androidTestError(reason, "Impossible de détecter les appareils virtuels."));
     } finally { setLoading(false); }
   }
 
@@ -90,7 +97,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
       const next = await bridge().androidTest.run({ projectId: project.id, recordId: record.id, selection: target });
       if (!next.cancelled) setResult(next);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Le test Android n’a pas pu démarrer.");
+      setError(androidTestError(reason, "Le test Android n’a pas pu démarrer."));
     } finally { setBusy(false); }
   }
 

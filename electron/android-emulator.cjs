@@ -30,6 +30,18 @@ function onlineEmulators(stdout) {
     return validSerial(serial) && state === "device" ? [serial] : [];
   });
 }
+
+// Package Manager prints flattened ComponentNames. Accept only the selected
+// application's components, never a system resolver or shell metacharacters.
+function launcherComponents(stdout, packageName) {
+  if (!isAndroidApplicationId(packageName)) return [];
+  return [...new Set(String(stdout).split(/\r?\n/).map((line) => line.trim()).filter((line) => {
+    const [owner, activity, extra] = line.split("/");
+    return owner === packageName && extra === undefined &&
+      typeof activity === "string" && activity.length <= 512 &&
+      /^\.?[A-Za-z_][A-Za-z0-9_]*(?:[.$][A-Za-z0-9_]+)*$/.test(activity);
+  }))];
+}
 function profilePlan(id, arch = process.arch) {
   const profile = PROFILES.find((p) => p.id === id);
   const abi = arch === "arm64" ? "arm64-v8a" : arch === "x64" ? "x86_64" : null;
@@ -200,6 +212,59 @@ class AndroidEmulator {
     return { t, serial, name };
   }
 
+  async resolveLauncher(t, serial, packageName) {
+    const intent = [
+      "--user", "current", "--query-flags", "0",
+      "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER",
+      "-p", packageName,
+    ];
+    const options = { env: t.env, timeout: 15_000 };
+    const resolve = await this.run(t.adb, ["-s", serial, "shell", "cmd", "package", "resolve-activity", "--components", ...intent], options);
+    const preferred = launcherComponents(resolve, packageName);
+    if (preferred.length === 1) return preferred[0];
+    // Multiple launcher icons may cause the resolver to return Android's own
+    // chooser. Query actual launchable activities instead of launching it.
+    const queried = await this.run(t.adb, ["-s", serial, "shell", "cmd", "package", "query-activities", "--components", ...intent], options);
+    const candidates = launcherComponents(queried, packageName);
+    if (candidates.length === 1) return candidates[0];
+    if (candidates.length > 1) {
+      throw new Error("L'application est installée, mais possède plusieurs entrées de lancement sans choix par défaut. Ouvrez-la depuis l'écran d'accueil de l'émulateur.");
+    }
+    return null;
+  }
+
+  async openApp(t, serial, name, packageName) {
+    let component;
+    try {
+      component = await this.resolveLauncher(t, serial, packageName);
+      if (!component) {
+        // The freshly installed package may not have been indexed yet.
+        await this.sleep(1500);
+        if (await this.avdSerial(t, name) !== serial) throw new Error("Le téléphone virtuel a été déconnecté.");
+        component = await this.resolveLauncher(t, serial, packageName);
+      }
+    } catch (error) {
+      throw new Error(`L'application est installée, mais son activité de lancement n'a pas pu être déterminée. ${String(error.message ?? error).slice(-600)}`);
+    }
+    if (!component) {
+      throw new Error("Le fichier est installé, mais Android ne trouve aucune activité de lancement pour cette application sur l'utilisateur actif. Vérifiez si son icône apparaît dans le téléphone virtuel ; si elle est absente, le manifeste Android doit être contrôlé.");
+    }
+    if (await this.avdSerial(t, name) !== serial) throw new Error("Le téléphone virtuel a été déconnecté.");
+    // Launcher activities need not declare CATEGORY_DEFAULT. Starting the
+    // explicit ComponentName avoids the implicit intent's default-only lookup.
+    // adb shell parses remote shell syntax: quote nested class names with '$'.
+    const remoteComponent = component.includes("$") ? `'${component}'` : component;
+    let opened;
+    try {
+      opened = await this.run(t.adb, ["-s", serial, "shell", "am", "start", "-W", "--user", "current", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-n", remoteComponent], { env: t.env });
+    } catch (error) {
+      throw new Error(`L'application est installée, mais ne s'est pas ouverte. Ouvrez-la depuis l'écran d'accueil de l'émulateur. Détail : ${String(error.message ?? error).slice(-750)}`);
+    }
+    if (!/^Status:\s*ok\s*$/im.test(opened) || /\b(?:Error|Exception)(?:\s+type\s+\d+)?\s*:|\bSecurityException\b/i.test(opened)) {
+      throw new Error("L'application est installée mais ne s'est pas ouverte. Ouvrez-la dans l'émulateur et vérifiez son démarrage.");
+    }
+  }
+
   async test({ aabPath, packageName, versionCode, selection, progress = () => {} }) {
     if (!isAndroidApplicationId(packageName) || !Number.isSafeInteger(versionCode)) throw new Error("Identité Android invalide.");
     const bundle = await this.bundletool();
@@ -225,8 +290,7 @@ class AndroidEmulator {
       const installed = await this.run(t.adb, ["-s", serial, "shell", "dumpsys", "package", packageName], { env: t.env });
       if (Number(installed.match(/\bversionCode=(\d+)\b/)?.[1]) !== versionCode) throw new Error("La version installée ne correspond pas au fichier à tester.");
       progress("Ouverture de l'application…");
-      const opened = await this.run(t.adb, ["-s", serial, "shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", packageName], { env: t.env });
-      if (!/Status:\s*ok\b/i.test(opened) || /\b(Error|Exception):/i.test(opened)) throw new Error("L'application est installée mais ne s'est pas ouverte. Ouvrez-la dans l'émulateur et vérifiez son démarrage.");
+      await this.openApp(t, serial, name, packageName);
       return { deviceName: name, packageName, versionCode };
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });
@@ -234,4 +298,4 @@ class AndroidEmulator {
   }
 }
 
-module.exports = { AndroidEmulator, listAvds, onlineEmulators, profilePlan, validAvd, validSerial };
+module.exports = { AndroidEmulator, listAvds, onlineEmulators, launcherComponents, profilePlan, validAvd, validSerial };

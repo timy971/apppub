@@ -3,7 +3,7 @@ const test = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const {
-  AndroidEmulator, listAvds, onlineEmulators, profilePlan, validAvd,
+  AndroidEmulator, listAvds, onlineEmulators, launcherComponents, profilePlan, validAvd,
 } = require("../electron/android-emulator.cjs");
 
 test("AVD selection accepts names only and chooses the host-native image", () => {
@@ -19,12 +19,18 @@ test("physical devices, wireless phones and offline emulators are never treated 
   assert.deepEqual(onlineEmulators("List of devices attached\nABC123\tdevice\n192.168.1.1:5555 device\nemulator-5554 offline\nemulator-5556 device\n"), ["emulator-5556"]);
 });
 
-function fixture({ installedVersion = 42, launchOutput = "Status: ok", installError, disconnected = false, appearance = true, available = "Test_Pixel" } = {}) {
+function fixture({
+  installedVersion = 42, launchOutput = "Status: ok", launchError, installError,
+  disconnected = false, appearance = true, available = "Test_Pixel",
+  resolveOutput = "com.example.app/.MainActivity", queryOutput = "No activities found",
+  resolveAfterRetry = false,
+} = {}) {
   const commands = [];
   let started = false;
   let installed = false;
   let tempApks;
   let tick = 0;
+  let resolutionCount = 0;
   const run = async (command, args) => {
     commands.push([command, ...args]);
     if (args[0] === "-list-avds") return available;
@@ -41,7 +47,15 @@ function fixture({ installedVersion = 42, launchOutput = "Status: ok", installEr
       installed = true; return "";
     }
     if (args.includes("dumpsys")) return `versionCode=${installedVersion} minSdk=23 targetSdk=36`;
-    if (args.includes("am")) return launchOutput;
+    if (args.includes("resolve-activity")) {
+      resolutionCount++;
+      return resolveAfterRetry && resolutionCount === 1 ? "No activity found" : resolveOutput;
+    }
+    if (args.includes("query-activities")) return queryOutput;
+    if (args.includes("am")) {
+      if (launchError) throw new Error(launchError);
+      return launchOutput;
+    }
     throw new Error("unexpected command " + args.join(" "));
   };
   const emulator = new AndroidEmulator({
@@ -70,7 +84,15 @@ test("reuses the selected emulator, converts the exact AAB, installs split APKs 
   assert.ok(build.includes("--device-id=emulator-5556"));
   const install = f.commands.find((c) => c.includes("install-apks"));
   assert.ok(install.includes("--device-id=emulator-5556"));
-  assert.ok(f.commands.find((c) => c.includes("am")).includes("emulator-5556"));
+  const resolved = f.commands.find((c) => c.includes("resolve-activity"));
+  assert.ok(resolved.includes("emulator-5556"));
+  assert.ok(resolved.includes("current"));
+  assert.equal(resolved[resolved.indexOf("--query-flags") + 1], "0");
+  assert.ok(resolved.includes("android.intent.category.LAUNCHER"));
+  const launch = f.commands.find((c) => c.includes("am"));
+  assert.ok(launch.includes("emulator-5556"));
+  assert.equal(launch[launch.indexOf("-n") + 1], "com.example.app/.MainActivity");
+  assert.equal(launch.includes("-p"), false, "start the explicit launcher, not a default-only implicit intent");
   assert.ok(!f.commands.flat().includes("physical123"));
   assert.equal(fs.existsSync(path.dirname(f.temp())), false);
 });
@@ -103,6 +125,73 @@ test("an installation reporting the wrong version is not treated as a successful
 
 test("an app that fails to launch is not treated as a successful test", async () => {
   const f = fixture({ launchOutput: "Error: Activity not started" });
+  await assert.rejects(f.start(), /ne s'est pas ouverte/);
+});
+
+test("launches a launcher alias or a class with a different namespace without guessing MainActivity", async () => {
+  for (const component of ["com.example.app/.LaunchAlias", "com.example.app/org.capacitor.MainActivity"]) {
+    const f = fixture({ resolveOutput: component });
+    await f.start();
+    const launch = f.commands.find((c) => c.includes("am"));
+    assert.equal(launch[launch.indexOf("-n") + 1], component);
+  }
+});
+
+test("filters foreign or malformed components before constructing remote shell arguments", () => {
+  assert.deepEqual(launcherComponents([
+    "android/com.android.internal.app.ResolverActivity",
+    "com.other.app/.Main",
+    "com.example.app/.Main;touch",
+    "com.example.app/.Main/other",
+    "com.example.app/.Main",
+    "com.example.app/.Main",
+    "com.example.app/org.example.Outer$Inner",
+  ].join("\n"), "com.example.app"), [
+    "com.example.app/.Main", "com.example.app/org.example.Outer$Inner",
+  ]);
+});
+
+test("queries actual launchers if Android returns a system chooser", async () => {
+  const f = fixture({
+    resolveOutput: "android/com.android.internal.app.ResolverActivity",
+    queryOutput: "com.example.app/.LaunchAlias",
+  });
+  await f.start();
+  assert.ok(f.commands.some((c) => c.includes("query-activities")));
+  const launch = f.commands.find((c) => c.includes("am"));
+  assert.equal(launch[launch.indexOf("-n") + 1], "com.example.app/.LaunchAlias");
+});
+
+test("retries discovery once if package indexing is delayed", async () => {
+  const f = fixture({ resolveAfterRetry: true });
+  await f.start();
+  assert.equal(f.commands.filter((c) => c.includes("resolve-activity")).length, 2);
+});
+
+test("a package without a launcher reports a clear diagnosis, without launching another app", async () => {
+  const f = fixture({ resolveOutput: "No activity found" });
+  await assert.rejects(f.start(), /aucune activité de lancement/);
+  assert.equal(f.commands.some((c) => c.includes("am")), false);
+  assert.equal(fs.existsSync(path.dirname(f.temp())), false);
+});
+
+test("ambiguous app launchers do not result in arbitrary opening", async () => {
+  const f = fixture({
+    resolveOutput: "android/com.android.internal.app.ResolverActivity",
+    queryOutput: "com.example.app/.First\ncom.example.app/.Second",
+  });
+  await assert.rejects(f.start(), /plusieurs entrées de lancement/);
+  assert.equal(f.commands.some((c) => c.includes("am")), false);
+});
+
+test("the reported ADB nonzero exit is translated without claiming a successful launch", async () => {
+  const f = fixture({ launchError: "Error: Activity not started, unable to resolve Intent" });
+  await assert.rejects(f.start(), /L'application est installée, mais ne s'est pas ouverte/);
+  assert.equal(fs.existsSync(path.dirname(f.temp())), false);
+});
+
+test("launch timeout is not a successful test", async () => {
+  const f = fixture({ launchOutput: "Status: timeout" });
   await assert.rejects(f.start(), /ne s'est pas ouverte/);
 });
 
