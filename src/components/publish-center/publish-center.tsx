@@ -272,6 +272,17 @@ export function PublishCenter({ project }: { project: Project }) {
   return (
     <div className="space-y-4">
       <PublishExplainer />
+      <Card className="flex flex-wrap items-center justify-between gap-3 p-4 shadow-soft">
+        <div>
+          <h2 className="text-sm font-semibold">Tester avant de publier (facultatif)</h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Ouvrez cette version sur un téléphone Android virtuel avant de l'envoyer sur Google Play.
+          </p>
+        </div>
+        <Button asChild variant="outline" size="sm">
+          <Link to="/build" hash="android-test">Tester l’application</Link>
+        </Button>
+      </Card>
       <PublishedUpdateCard
         project={project}
         artifactReady={artifact.status === "valid" && !!artifact.path}

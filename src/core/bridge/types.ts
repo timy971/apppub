@@ -333,6 +333,26 @@ export interface GooglePlayPublishResult {
   committedAt?: string;
 }
 
+export type AndroidTestSelection = { kind: "existing" | "profile"; id: string };
+
+export interface AndroidTestDevices {
+  devices: string[];
+  profiles: { id: string; label: string }[];
+  ready: boolean;
+  hint?: string;
+}
+
+export type AndroidTestResult =
+  | { cancelled: true }
+  | {
+      cancelled: false;
+      deviceName: string;
+      packageName: string;
+      versionCode: number;
+      versionName: string;
+      artifactSha256: string;
+    };
+
 export interface SystemBridge {
   readonly runtime: "electron" | "web";
 
@@ -442,6 +462,16 @@ export interface SystemBridge {
       desired: AndroidCorrectionDesired,
       token: string,
     ): Promise<AndroidCorrectionResult>;
+  };
+
+  androidTest: {
+    inspect(): Promise<AndroidTestDevices>;
+    status(): Promise<{ projectId: string; stage: string } | null>;
+    run(args: {
+      projectId: string;
+      recordId: string;
+      selection: AndroidTestSelection;
+    }): Promise<AndroidTestResult>;
   };
 
   aab: {
@@ -642,3 +672,4 @@ export interface SystemBridge {
     verifyAab(path: string): Promise<SigningAabVerifyResult>;
   };
 }
+

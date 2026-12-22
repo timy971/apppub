@@ -27,6 +27,7 @@ interface AppPublisherApi {
   publicationArtifacts: SystemBridge["publicationArtifacts"];
   androidPreparation: SystemBridge["androidPreparation"];
   androidCorrections: SystemBridge["androidCorrections"];
+  androidTest: SystemBridge["androidTest"];
   aab: SystemBridge["aab"];
   gradle: SystemBridge["gradle"];
   backups: SystemBridge["backups"];
@@ -117,6 +118,12 @@ export const electronBridge: SystemBridge = {
     preview: (projectPath, desired) => ensure().androidCorrections.preview(projectPath, desired),
     apply: (projectPath, desired, token) =>
       ensure().androidCorrections.apply(projectPath, desired, token),
+  },
+
+  androidTest: {
+    inspect: () => ensure().androidTest.inspect(),
+    status: () => ensure().androidTest.status(),
+    run: (args) => ensure().androidTest.run(args),
   },
 
   aab: {
@@ -215,3 +222,4 @@ function createExecutionId(): string {
   }
   return `exec_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
 }
+

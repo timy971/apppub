@@ -84,6 +84,7 @@ const {
   loadGooglePlayOAuthConfig,
   oauthConfigFromStoredCredentials,
 } = require("./google-play-oauth.cjs");
+const { AndroidEmulator, profilePlan, validAvd } = require("./android-emulator.cjs");
 const { MacUpdateManager } = require("./update-manager.cjs");
 const { autoUpdater } = require("electron-updater");
 
@@ -2539,6 +2540,103 @@ async function validateWithBundletool(aabPath) {
         detail: redactSensitiveText(`${result.stderr}\n${result.stdout}`).trim().slice(-2_000),
       };
 }
+
+/* ---------- IPC : test local du fichier Android exact ---------- */
+async function resolveTestBundletool() {
+  const candidates = [
+    process.env.APPPUBLISHER_BUNDLETOOL_JAR,
+    process.resourcesPath && path.join(process.resourcesPath, "tools", "bundletool.jar"),
+    path.join(app.getAppPath(), "tools", "bundletool.jar"),
+  ].filter(Boolean);
+  for (const jar of candidates) {
+    if (!fs.existsSync(jar)) continue;
+    const result = await runJdkTool("java", ["-jar", jar, "version"]);
+    if (result.code === 0) return { command: resolveJdkTool("java"), prefix: ["-jar", jar] };
+  }
+  const probe = await runProcess("bundletool", ["version"], 10_000);
+  return probe.code === 0 ? { command: "bundletool", prefix: [] } : null;
+}
+
+const androidEmulator = new AndroidEmulator({
+  sdkPath: resolveAndroidSdkPath,
+  bundletool: resolveTestBundletool,
+});
+let androidTestProgress = null;
+
+ipcMain.handle("android-test:inspect", () => androidEmulator.inspect());
+ipcMain.handle("android-test:status", () => androidTestProgress);
+ipcMain.handle("android-test:run", async (_event, args) => {
+  if (androidTestProgress) throw new Error("Un test Android est déjà en cours.");
+  if (typeof args?.projectId !== "string" || typeof args?.recordId !== "string") {
+    throw new Error("Sélectionnez un fichier Android enregistré.");
+  }
+  const selection = args.selection;
+  const deviceLabel = selection?.kind === "profile"
+    ? profilePlan(selection.id).label
+    : selection?.kind === "existing" && validAvd(selection.id) ? selection.id : null;
+  if (!deviceLabel) throw new Error("Téléphone virtuel invalide.");
+  const projects = durableStore.get("projects");
+  const history = durableStore.get("history");
+  const project = projects.ok && Array.isArray(projects.value)
+    ? projects.value.find((item) => item?.id === args.projectId) : null;
+  const record = history.ok && Array.isArray(history.value)
+    ? history.value.find((item) => item?.id === args.recordId && item.projectId === args.projectId) : null;
+  const packageName = resolveStoredAndroidPackage(project);
+  if (!project || !resolveWithinAllowed(project.localPath) || !isAndroidApplicationId(packageName) ||
+      !record || record.outcome !== "success" ||
+      record.version !== project.currentVersion || record.build !== project.currentBuild) {
+    throw new Error("Le fichier ne correspond pas à la version actuelle du projet. Créez un nouvel AAB.");
+  }
+  const aabPath = resolveWithinAllowed(record.artifactPath);
+  if (!aabPath || path.extname(aabPath).toLowerCase() !== ".aab") {
+    throw new Error("Le fichier AAB est introuvable. Recréez-le depuis AppPublisher.");
+  }
+  androidTestProgress = { projectId: project.id, stage: "Vérification du fichier Android…" };
+  let directory;
+  try {
+    directory = await fs.promises.mkdtemp(path.join(app.getPath("temp"), "apppublisher-test-"));
+    const snapshot = path.join(directory, "release.aab");
+    await fs.promises.copyFile(aabPath, snapshot);
+    const archive = inspectAabArchive(snapshot);
+    if (archive.packageName !== packageName || archive.versionName !== record.version ||
+        archive.versionCode !== record.build) {
+      throw new Error("Le package ou la version du fichier AAB ne correspond pas au projet.");
+    }
+    const artifactSha256 = await hashFile(snapshot);
+    if (record.aabValidation?.artifactSha256 &&
+        artifactSha256 !== record.aabValidation.artifactSha256.toUpperCase()) {
+      throw new Error("Le contenu de l'AAB a changé depuis sa création. Recréez le fichier.");
+    }
+    const signature = await verifyAabSignature(snapshot);
+    if (!signature.ok) throw new Error("Le fichier AAB n'a pas une signature valide.");
+    const confirmation = await dialog.showMessageBox(mainWindow ?? undefined, {
+      type: "question",
+      title: "Tester sur un téléphone virtuel",
+      message: `Tester ${project.name} · v${record.version} (build ${record.build}) ?`,
+      detail: `Appareil : ${deviceLabel}. AppPublisher pourra télécharger plusieurs Go de composants Android, créer un appareil virtuel et installer une copie signée pour les tests. Aucune publication, aucune suppression de données et aucune modification du fichier original.`,
+      buttons: ["Lancer le test", "Annuler"],
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (confirmation.response !== 0) return { cancelled: true };
+    const result = await androidEmulator.test({
+      aabPath: snapshot,
+      packageName,
+      versionCode: archive.versionCode,
+      selection,
+      progress: (stage) => { androidTestProgress = { projectId: project.id, stage }; },
+    });
+    return { ...result, artifactSha256, versionName: archive.versionName, cancelled: false };
+  } catch (error) {
+    throw new Error(redactSensitiveText(error?.message ?? String(error)).slice(-2200));
+  } finally {
+    try {
+      if (directory) await fs.promises.rm(directory, { recursive: true, force: true });
+    } finally {
+      androidTestProgress = null;
+    }
+  }
+});
 
 function safeExpectedAab(value) {
   const cleanString = (candidate, max) =>

@@ -1,0 +1,237 @@
+/**
+ * Local Android test bench. Only native, fixed SDK commands are permitted.
+ * Never targets a physical device, wipes an AVD or touches publication keys.
+ */
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { execFile, spawn } = require("node:child_process");
+const { findSdkmanager } = require("./android-sdk-manager.cjs");
+const { javaEnvironment } = require("./android-toolchain.cjs");
+const { isAndroidApplicationId } = require("./android-package-identity.cjs");
+
+const API = 35;
+const PROFILES = [
+  { id: "compact", label: "Téléphone compact (Pixel 4a)", device: "pixel_4a" },
+  { id: "standard", label: "Téléphone standard (Pixel 7)", device: "pixel_7" },
+  { id: "large", label: "Grand téléphone (Pixel 7 Pro)", device: "pixel_7_pro" },
+  { id: "tablet", label: "Tablette (Pixel Tablet)", device: "pixel_tablet" },
+];
+const validAvd = (name) =>
+  typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name);
+const validSerial = (serial) => /^emulator-\d{4,5}$/.test(serial);
+
+function listAvds(stdout) {
+  return [...new Set(stdout.split(/\r?\n/).map((s) => s.trim()).filter(validAvd))];
+}
+function onlineEmulators(stdout) {
+  return stdout.split(/\r?\n/).flatMap((line) => {
+    const [serial, state] = line.trim().split(/\s+/);
+    return validSerial(serial) && state === "device" ? [serial] : [];
+  });
+}
+function profilePlan(id, arch = process.arch) {
+  const profile = PROFILES.find((p) => p.id === id);
+  const abi = arch === "arm64" ? "arm64-v8a" : arch === "x64" ? "x86_64" : null;
+  if (!profile || !abi) throw new Error("Profil de téléphone non disponible.");
+  return {
+    ...profile,
+    abi,
+    name: `AppPublisher_${profile.device}_API_${API}_${abi.replace(/-/g, "_")}`,
+    image: `system-images;android-${API};google_apis;${abi}`,
+  };
+}
+
+function execute(command, args, { env, timeout = 60_000, input } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, args, { env, timeout, maxBuffer: 8 * 1024 * 1024, shell: false },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = `${stderr}\n${stdout}`.trim().slice(-1800);
+          reject(new Error(detail || error.message));
+        } else resolve(stdout);
+      });
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+  });
+}
+
+function startEmulator(command, name, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, ["-avd", name], {
+      env, detached: true, stdio: "ignore", shell: false,
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve(child);
+    });
+  });
+}
+
+class AndroidEmulator {
+  constructor({ sdkPath, bundletool, run = execute, launch = startEmulator, sleep, now, platform = process.platform, arch = process.arch }) {
+    this.sdkPath = sdkPath;
+    this.bundletool = bundletool;
+    this.run = run;
+    this.launch = launch;
+    this.sleep = sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.now = now ?? Date.now;
+    this.platform = platform;
+    this.arch = arch;
+  }
+
+  tools() {
+    const sdk = this.sdkPath();
+    if (!sdk) return {};
+    const sdkmanager = findSdkmanager(sdk);
+    const avdmanager = sdkmanager && path.join(path.dirname(sdkmanager), "avdmanager");
+    const emulator = path.join(sdk, "emulator", "emulator");
+    const adb = path.join(sdk, "platform-tools", "adb");
+    const exists = (p) => Boolean(p && fs.existsSync(p));
+    return {
+      sdk, sdkmanager, avdmanager: exists(avdmanager) ? avdmanager : undefined,
+      emulator: exists(emulator) ? emulator : undefined,
+      adb: exists(adb) ? adb : undefined,
+      env: { ...process.env, ...javaEnvironment(), ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk },
+    };
+  }
+
+  async inspect() {
+    if (!["darwin", "linux"].includes(this.platform) || !["arm64", "x64"].includes(this.arch)) {
+      return { devices: [], profiles: [], ready: false, hint: "Ce premier module est disponible sur macOS et Linux compatibles." };
+    }
+    const t = this.tools();
+    if (!t.sdk) return { devices: [], profiles: [], ready: false, hint: "Installez Android Studio et son SDK Android, puis cliquez sur Actualiser." };
+    let devices = [];
+    if (t.emulator && t.adb) {
+      devices = listAvds(await this.run(t.emulator, ["-list-avds"], { env: t.env }));
+    }
+    const profiles = t.sdkmanager && t.avdmanager
+      ? PROFILES.map(({ id, label }) => ({ id, label: `${label} · Android 15` }))
+      : [];
+    const bundle = await this.bundletool();
+    if (!bundle) return { devices, profiles, ready: false, hint: "Bundletool est introuvable. Mettez AppPublisher à jour ou installez bundletool." };
+    return {
+      devices, profiles, ready: devices.length > 0 || profiles.length > 0,
+      hint: devices.length || profiles.length ? undefined :
+        "Dans Android Studio, installez Android Emulator, Platform-Tools et Android SDK Command-line Tools, puis créez un appareil dans Device Manager et actualisez.",
+    };
+  }
+
+  async avdSerial(t, name) {
+    const connected = onlineEmulators(await this.run(t.adb, ["devices"], { env: t.env, timeout: 15_000 }));
+    for (const serial of connected) {
+      try {
+        const output = await this.run(t.adb, ["-s", serial, "emu", "avd", "name"], { env: t.env, timeout: 10_000 });
+        if (output.split(/\r?\n/)[0].trim() === name) return serial;
+      } catch { /* Device may still be booting. */ }
+    }
+    return null;
+  }
+
+  async waitForBoot(t, name, child) {
+    const deadline = this.now() + 240_000;
+    while (this.now() < deadline) {
+      const serial = await this.avdSerial(t, name);
+      if (serial) {
+        try {
+          const completed = await this.run(t.adb, ["-s", serial, "shell", "getprop", "sys.boot_completed"], { env: t.env, timeout: 10_000 });
+          if (completed.trim() === "1") return serial;
+        } catch { /* Retry until boot/timeout. */ }
+      }
+      if (child && (child.exitCode != null || child.signalCode != null)) throw new Error("L'émulateur s'est arrêté au démarrage. Essayez de l'ouvrir dans Android Studio (Device Manager).");
+      await this.sleep(2000);
+    }
+    throw new Error("Le téléphone virtuel ne répond pas encore. Attendez son démarrage puis réessayez, ou ouvrez-le dans Android Studio.");
+  }
+
+  async prepareDevice(selection, progress) {
+    let t = this.tools();
+    if (!t.sdk || !["darwin", "linux"].includes(this.platform)) throw new Error("SDK Android ou système non compatible.");
+    let name;
+    if (selection?.kind === "profile") {
+      const plan = profilePlan(selection.id, this.arch);
+      name = plan.name;
+      if (!t.sdkmanager || !t.avdmanager) throw new Error("Installez Android SDK Command-line Tools depuis Android Studio.");
+      const packages = [];
+      if (!t.emulator) packages.push("emulator");
+      if (!t.adb) packages.push("platform-tools");
+      const imagePath = path.join(t.sdk, "system-images", `android-${API}`, "google_apis", plan.abi, "system.img");
+      if (!fs.existsSync(imagePath)) packages.push(plan.image);
+      if (packages.length) {
+        progress("Téléchargement des composants Android (cela peut prendre plusieurs minutes)…");
+        try {
+          // No silent acceptance of new SDK licenses.
+          await this.run(t.sdkmanager, [`--sdk_root=${t.sdk}`, ...packages], { env: t.env, timeout: 25 * 60_000 });
+        } catch {
+          throw new Error("Le téléchargement Android a échoué. Vérifiez la connexion, l'espace disque et les licences dans le SDK Manager d'Android Studio, puis réessayez.");
+        }
+        t = this.tools();
+      }
+      if (!t.emulator || !t.adb || !fs.existsSync(imagePath)) throw new Error("Composants Android incomplets. Terminez leur installation dans le SDK Manager.");
+      const avds = listAvds(await this.run(t.emulator, ["-list-avds"], { env: t.env }));
+      if (!avds.includes(name)) {
+        progress("Création du téléphone virtuel…");
+        try {
+          await this.run(t.avdmanager, ["create", "avd", "-n", name, "-k", plan.image, "-d", plan.device], { env: t.env, input: "no\n" });
+        } catch {
+          throw new Error("Ce modèle n'a pas pu être créé. Mettez à jour Android SDK Command-line Tools ou créez un téléphone dans Device Manager d'Android Studio, puis actualisez.");
+        }
+      }
+    } else if (selection?.kind === "existing" && validAvd(selection.id)) {
+      name = selection.id;
+      if (!t.emulator || !t.adb) throw new Error("Android Emulator et Platform-Tools sont nécessaires.");
+      const avds = listAvds(await this.run(t.emulator, ["-list-avds"], { env: t.env }));
+      if (!avds.includes(name)) throw new Error("Le téléphone sélectionné n'existe plus. Actualisez la liste.");
+    } else throw new Error("Sélectionnez un téléphone virtuel valide.");
+    progress("Démarrage du téléphone virtuel…");
+    const running = await this.avdSerial(t, name);
+    let child;
+    if (!running) {
+      // If an emulator is already starting, do not accidentally launch a second instance.
+      const output = await this.run(t.adb, ["devices"], { env: t.env });
+      if (output.split(/\r?\n/).some((line) => /^emulator-\d+\s+offline\b/.test(line))) {
+        throw new Error("Un émulateur est en cours de démarrage. Attendez quelques instants et réessayez.");
+      }
+      child = await this.launch(t.emulator, name, t.env);
+    }
+    const serial = await this.waitForBoot(t, name, child);
+    return { t, serial, name };
+  }
+
+  async test({ aabPath, packageName, versionCode, selection, progress = () => {} }) {
+    if (!isAndroidApplicationId(packageName) || !Number.isSafeInteger(versionCode)) throw new Error("Identité Android invalide.");
+    const bundle = await this.bundletool();
+    if (!bundle) throw new Error("Bundletool est introuvable.");
+    const { t, serial, name } = await this.prepareDevice(selection, progress);
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "apppublisher-apks-"));
+    const apks = path.join(temporary, "test.apks");
+    try {
+      // Explicitly use the isolated emulator; bundletool's debug signing is local only.
+      progress("Conversion du fichier AAB en application installable…");
+      await this.run(bundle.command, [...bundle.prefix, "build-apks", `--bundle=${aabPath}`, `--output=${apks}`, "--connected-device", `--device-id=${serial}`, `--adb=${t.adb}`], { env: t.env, timeout: 300_000 });
+      if (await this.avdSerial(t, name) !== serial) throw new Error("Le téléphone virtuel a changé. Relancez le test.");
+      progress("Installation de l'application sur le téléphone virtuel…");
+      try {
+        await this.run(bundle.command, [...bundle.prefix, "install-apks", `--apks=${apks}`, `--device-id=${serial}`, `--adb=${t.adb}`], { env: t.env, timeout: 180_000 });
+      } catch (error) {
+        if (/INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE)/i.test(String(error))) {
+          throw new Error("Une autre version ou signature est déjà installée. Choisissez un autre appareil virtuel ou désinstallez manuellement l'ancienne application si vous souhaitez effacer ses données.");
+        }
+        throw error;
+      }
+      if (await this.avdSerial(t, name) !== serial) throw new Error("Le téléphone virtuel a été déconnecté.");
+      const installed = await this.run(t.adb, ["-s", serial, "shell", "dumpsys", "package", packageName], { env: t.env });
+      if (Number(installed.match(/\bversionCode=(\d+)\b/)?.[1]) !== versionCode) throw new Error("La version installée ne correspond pas au fichier à tester.");
+      progress("Ouverture de l'application…");
+      const opened = await this.run(t.adb, ["-s", serial, "shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER", "-p", packageName], { env: t.env });
+      if (!/Status:\s*ok\b/i.test(opened) || /\b(Error|Exception):/i.test(opened)) throw new Error("L'application est installée mais ne s'est pas ouverte. Ouvrez-la dans l'émulateur et vérifiez son démarrage.");
+      return { deviceName: name, packageName, versionCode };
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+    }
+  }
+}
+
+module.exports = { AndroidEmulator, listAvds, onlineEmulators, profilePlan, validAvd, validSerial };

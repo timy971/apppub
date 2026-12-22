@@ -332,6 +332,19 @@ export const webBridge: SystemBridge = {
     },
   },
 
+  androidTest: {
+    async inspect() {
+      return {
+        devices: [],
+        profiles: [],
+        ready: false,
+        hint: "Le téléphone virtuel est disponible uniquement dans AppPublisher installé.",
+      };
+    },
+    async status() { return null; },
+    async run() { throw new Error("Test Android indisponible dans l’aperçu Web."); },
+  },
+
   aab: {
     async inspect(request) {
       const reportPath = request.persistReport
@@ -576,3 +589,4 @@ export const webBridge: SystemBridge = {
     },
   },
 };
+

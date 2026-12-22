@@ -162,6 +162,12 @@ contextBridge.exposeInMainWorld("appPublisher", {
       inv("android-corrections:apply", projectPath, desired, token),
   },
 
+  androidTest: {
+    inspect: () => inv("android-test:inspect"),
+    status: () => inv("android-test:status"),
+    run: (args) => inv("android-test:run", args),
+  },
+
   aab: {
     inspect: (request) => inv("aab:inspect", request),
   },
@@ -245,3 +251,4 @@ contextBridge.exposeInMainWorld("appPublisher", {
 });
 
 sendDiag({ level: "info", message: "preload loaded" });
+

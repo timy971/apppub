@@ -22,6 +22,7 @@ import { SidePanel } from "./side-panel";
 import { LogConsole } from "./log-console";
 import { ResultCard } from "./result-card";
 import { BuildArtifactsCard } from "./build-artifacts-card";
+import { AndroidTestCard } from "./android-test-card";
 import { BuildErrorPanel } from "./error-panel";
 import { LiveStatus } from "./live-status";
 import { BuildTips } from "./build-tips";
@@ -233,6 +234,11 @@ export function BuildCenter({ project }: Props) {
       />
 
       <BuildArtifactsCard project={project} revision={`${snap.id}:${snap.status}:${artifactRevision}`} />
+      <AndroidTestCard
+        project={project}
+        revision={`${snap.id}:${snap.status}:${artifactRevision}`}
+        building={snap.status === "running"}
+      />
 
       <div
         className={
@@ -350,3 +356,4 @@ function notify(title: string, body: string) {
     /* pas critique */
   }
 }
+
