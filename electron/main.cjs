@@ -84,7 +84,7 @@ const {
   loadGooglePlayOAuthConfig,
   oauthConfigFromStoredCredentials,
 } = require("./google-play-oauth.cjs");
-const { AndroidEmulator, profilePlan, validAvd } = require("./android-emulator.cjs");
+const { AndroidEmulator } = require("./android-emulator.cjs");
 const { commandToolsArchive, findCommandTools, installCommandTools } = require("./android-command-tools.cjs");
 const { AndroidTestLab } = require("./android-test-lab.cjs");
 const { MacUpdateManager } = require("./update-manager.cjs");
@@ -2562,6 +2562,7 @@ async function resolveTestBundletool() {
 const androidEmulator = new AndroidEmulator({
   sdkPath: resolveAndroidSdkPath,
   bundletool: resolveTestBundletool,
+  customRoot: path.join(app.getPath("userData"), "android-custom-avds"),
 });
 const androidTestLab = new AndroidTestLab({
   emulator: androidEmulator,
@@ -2608,6 +2609,13 @@ ipcMain.handle("android-test:install-tools", async (_event, projectId) => {
     throw new Error(redactSensitiveText(error?.message ?? String(error)).slice(-1200));
   } finally { androidTestProgress = null; }
 });
+ipcMain.handle("android-test:list-images", async (_event, projectId) => {
+  requireAndroidTestProject(projectId);
+  if (androidTestProgress || androidTestLab.busy) throw new Error("Un test ou une installation est déjà en cours.");
+  androidTestProgress = { projectId, stage: "Recherche des versions Android…" };
+  try { return await androidEmulator.listImages(); }
+  finally { androidTestProgress = null; }
+});
 ipcMain.handle("android-test:history", (_event, projectId) => {
   requireAndroidTestProject(projectId);
   return androidTestLab.history(projectId);
@@ -2628,10 +2636,9 @@ ipcMain.handle("android-test:run", async (_event, args) => {
     throw new Error("Sélectionnez un fichier Android enregistré.");
   }
   const selection = args.selection;
-  const deviceLabel = selection?.kind === "profile"
-    ? profilePlan(selection.id).label
-    : selection?.kind === "existing" && validAvd(selection.id) ? selection.id : null;
-  if (!deviceLabel) throw new Error("Téléphone virtuel invalide.");
+  if (!selection || !["existing", "profile", "custom"].includes(selection.kind) || typeof selection.id !== "string") {
+    throw new Error("Téléphone virtuel invalide.");
+  }
   const projects = durableStore.get("projects");
   const history = durableStore.get("history");
   const project = projects.ok && Array.isArray(projects.value)
@@ -2651,6 +2658,7 @@ ipcMain.handle("android-test:run", async (_event, args) => {
   androidTestProgress = { projectId: project.id, stage: "Vérification du fichier Android…" };
   let directory;
   try {
+    const deviceLabel = await androidEmulator.describeSelection(selection);
     directory = await fs.promises.mkdtemp(path.join(app.getPath("temp"), "apppublisher-test-"));
     const snapshot = path.join(directory, "release.aab");
     await fs.promises.copyFile(aabPath, snapshot);

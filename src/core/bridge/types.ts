@@ -333,11 +333,33 @@ export interface GooglePlayPublishResult {
   committedAt?: string;
 }
 
-export type AndroidTestSelection = { kind: "existing" | "profile"; id: string };
+export interface AndroidCustomProfile {
+  form: "phone" | "tablet";
+  width: number;
+  height: number;
+  density: number;
+  ramMb: number;
+}
+export type AndroidTestSelection =
+  | { kind: "existing"; id: string }
+  | { kind: "profile"; id: string; imageId?: string }
+  | { kind: "custom"; id: "custom"; custom: AndroidCustomProfile; imageId?: string };
+export type AndroidDeviceCategory = "compact" | "phone" | "large" | "tablet" | "foldable";
+export interface AndroidTestImage {
+  id: string;
+  api: number;
+  tag: "google_apis" | "google_apis_playstore";
+  abi: string;
+  installed: boolean;
+}
 
 export interface AndroidTestDevices {
   devices: string[];
-  profiles: { id: string; label: string }[];
+  profiles: { id: string; label: string; manufacturer?: string; category?: AndroidDeviceCategory }[];
+  dynamicCatalog?: boolean;
+  catalogHint?: string;
+  customAvailable?: boolean;
+  images?: AndroidTestImage[];
   ready: boolean;
   hint?: string;
   profilesReady?: boolean;
@@ -498,6 +520,7 @@ export interface SystemBridge {
 
   androidTest: {
     inspect(): Promise<AndroidTestDevices>;
+    listImages(projectId: string): Promise<AndroidTestImage[]>;
     installTools(projectId: string): Promise<{ cancelled: boolean }>;
     status(): Promise<{ projectId: string; stage: string } | null>;
     run(args: {

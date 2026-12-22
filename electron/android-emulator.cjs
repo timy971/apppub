@@ -9,6 +9,10 @@ const { execFile, spawn } = require("node:child_process");
 const { findCommandTools, commandToolsArchive } = require("./android-command-tools.cjs");
 const { javaEnvironment } = require("./android-toolchain.cjs");
 const { isAndroidApplicationId } = require("./android-package-identity.cjs");
+const {
+  nativeAbi, parseDeviceCatalog, parseImageId, imageFile, localImages, remoteImages,
+  deviceStem, validateCustom, customStem, configureCustomDevice,
+} = require("./android-device-catalog.cjs");
 
 const API = 35;
 const PROFILES = [
@@ -69,7 +73,7 @@ function selectProfileImage(sdk, plan) {
       if (!fs.existsSync(imagePath)) continue;
       return {
         ...plan,
-        name: "AppPublisher_" + plan.device + "_API_" + api + "_" + plan.abi.replace(/-/g, "_") + (tag === "google_apis_playstore" ? "_Play" : ""),
+        name: "AppPublisher_" + (plan.stem ?? plan.device) + "_API_" + api + "_" + plan.abi.replace(/-/g, "_") + (tag === "google_apis_playstore" ? "_Play" : ""),
         image: "system-images;android-" + api + ";" + tag + ";" + plan.abi,
         imagePath,
       };
@@ -106,7 +110,7 @@ function startEmulator(command, name, env) {
 }
 
 class AndroidEmulator {
-  constructor({ sdkPath, bundletool, run = execute, launch = startEmulator, sleep, now, platform = process.platform, arch = process.arch }) {
+  constructor({ sdkPath, bundletool, customRoot, run = execute, launch = startEmulator, sleep, now, platform = process.platform, arch = process.arch }) {
     this.sdkPath = sdkPath;
     this.bundletool = bundletool;
     this.run = run;
@@ -115,6 +119,9 @@ class AndroidEmulator {
     this.now = now ?? Date.now;
     this.platform = platform;
     this.arch = arch;
+    this.customRoot = customRoot;
+    this.catalogCache = null;
+    this.imageCache = null;
   }
 
   tools() {
@@ -132,6 +139,77 @@ class AndroidEmulator {
     };
   }
 
+  async hardwareProfiles(t, refresh = false) {
+    if (!t.avdmanager) return [];
+    if (!refresh && this.catalogCache?.sdk === t.sdk && this.now() - this.catalogCache.at < 60_000) {
+      return this.catalogCache.profiles;
+    }
+    const output = await this.run(t.avdmanager, ["list", "device"], { env: t.env, timeout: 30_000 });
+    const profiles = parseDeviceCatalog(output);
+    this.catalogCache = { sdk: t.sdk, at: this.now(), profiles };
+    return profiles;
+  }
+
+  async listImages() {
+    const t = this.tools();
+    if (!t.sdk || !t.sdkmanager || !nativeAbi(this.arch)) throw new Error("Installez les outils Android pour rechercher les versions disponibles.");
+    try {
+      const output = await this.run(t.sdkmanager, [`--sdk_root=${t.sdk}`, "--list", "--channel=0"], { env: t.env, timeout: 90_000 });
+      const images = remoteImages(output, t.sdk, this.arch);
+      this.imageCache = { sdk: t.sdk, images };
+      return images;
+    } catch {
+      throw new Error("Impossible de consulter les versions Android disponibles. Les images déjà installées restent utilisables.");
+    }
+  }
+
+  async resolveProfile(t, selection) {
+    if (!t.sdk || !t.sdkmanager || !t.avdmanager) throw new Error("Installez les outils Android pour créer ce modèle.");
+    let plan;
+    if (selection?.kind === "profile" && typeof selection.id === "string" && selection.id.startsWith("sdk:")) {
+      const entry = (await this.hardwareProfiles(t)).find((candidate) => candidate.id === selection.id);
+      if (!entry) throw new Error("Ce modèle n'est plus disponible dans le SDK. Actualisez le catalogue.");
+      const legacy = PROFILES.find((candidate) => candidate.device === entry.device);
+      const abi = nativeAbi(this.arch);
+      if (!abi) throw new Error("Architecture d'émulation non compatible.");
+      const stem = legacy ? entry.device : deviceStem(entry.device);
+      plan = { ...entry, stem, abi, name: `AppPublisher_${stem}_API_${API}_${abi.replace(/-/g, "_")}`, image: `system-images;android-${API};google_apis;${abi}` };
+    } else if (selection?.kind === "profile") {
+      plan = profilePlan(selection.id, this.arch);
+    } else if (selection?.kind === "custom" && selection.id === "custom") {
+      if (!this.customRoot) throw new Error("Dossier des appareils personnalisés indisponible.");
+      const spec = validateCustom(selection.custom);
+      const catalog = await this.hardwareProfiles(t);
+      const preferred = spec.form === "tablet" ? ["medium_tablet", "pixel_tablet", "large_tablet"] : ["medium_phone", "pixel_7", "pixel_8", "small_phone"];
+      const entry = preferred.map((id) => catalog.find((candidate) => candidate.device === id)).find(Boolean) ??
+        catalog.find((candidate) => spec.form === "tablet" ? candidate.category === "tablet" : ["phone", "compact", "large"].includes(candidate.category));
+      if (!entry) throw new Error("Aucun profil de base compatible dans le SDK pour cet appareil personnalisé.");
+      const abi = nativeAbi(this.arch);
+      if (!abi) throw new Error("Architecture d'émulation non compatible.");
+      const stem = customStem(spec);
+      plan = { id: "custom", device: entry.device, label: `Appareil personnalisé ${spec.width} × ${spec.height} px`, stem, abi, custom: spec,
+        name: `AppPublisher_${stem}_API_${API}_${abi.replace(/-/g, "_")}`, image: `system-images;android-${API};google_apis;${abi}` };
+    } else throw new Error("Sélectionnez un profil Android valide.");
+    if (selection.imageId !== undefined) {
+      const image = parseImageId(selection.imageId, this.arch);
+      if (!image) throw new Error("Image Android non compatible avec cet ordinateur.");
+      const file = imageFile(t.sdk, image);
+      if (!fs.existsSync(file) && !(this.imageCache?.sdk === t.sdk && this.imageCache.images.some((entry) => entry.id === image.id))) {
+        throw new Error("Cette version Android n'est pas dans la liste disponible. Actualisez les versions.");
+      }
+      const stem = plan.stem ?? plan.device;
+      return { ...plan, image: image.id, imagePath: file,
+        name: `AppPublisher_${stem}_API_${image.api}_${image.abi.replace(/-/g, "_")}${image.tag === "google_apis_playstore" ? "_Play" : ""}` };
+    }
+    return selectProfileImage(t.sdk, plan);
+  }
+
+  async describeSelection(selection) {
+    if (selection?.kind === "existing" && validAvd(selection.id)) return selection.id;
+    const plan = await this.resolveProfile(this.tools(), selection);
+    return plan.label + " · API " + plan.image.match(/android-(\d+)/)?.[1];
+  }
+
   async inspect() {
     if (!["darwin", "linux"].includes(this.platform) || !["arm64", "x64"].includes(this.arch)) {
       return { devices: [], profiles: [], ready: false, hint: "Ce premier module est disponible sur macOS et Linux compatibles." };
@@ -144,14 +222,29 @@ class AndroidEmulator {
     }
     // Never hide supported profiles just because a prerequisite is missing.
     // Existing AVDs remain immediately usable.
-    const profiles = PROFILES.map(({ id, label }) => ({ id, label }));
+    let profiles = PROFILES.map(({ id, label }) => ({ id, label, category: id === "standard" ? "phone" : id }));
     const profilesReady = Boolean(t.sdkmanager && t.avdmanager);
+    let catalogHint;
+    let dynamicCatalog = false;
+    if (profilesReady) {
+      try {
+        const discovered = await this.hardwareProfiles(t, true);
+        if (discovered.length) {
+          profiles = discovered.map(({ id, label, manufacturer, category }) => ({ id, label, manufacturer, category }));
+          dynamicCatalog = true;
+        } else catalogHint = "Le catalogue complet est indisponible ; les profils de base restent proposés.";
+      } catch {
+        catalogHint = "Le catalogue complet n'a pas pu être lu. Actualisez les outils Android ; les profils de base restent proposés.";
+      }
+    }
     const canInstallTools = !profilesReady && Boolean(commandToolsArchive(this.platform, this.arch));
     const bundle = await this.bundletool();
     const setupHint = profilesReady ? undefined :
       "Les outils de création de téléphones Android ne sont pas détectés. Installez-les pour créer ou réutiliser les autres modèles.";
-    if (!bundle) return { devices, profiles, profilesReady, canInstallTools, setupHint, ready: false, hint: "Bundletool est introuvable. Mettez AppPublisher à jour ou installez bundletool." };
-    return { devices, profiles, profilesReady, canInstallTools, setupHint, ready: true };
+    const catalog = { devices, profiles, profilesReady, canInstallTools, setupHint, catalogHint, dynamicCatalog,
+      customAvailable: Boolean(this.customRoot && dynamicCatalog), images: localImages(t.sdk, this.arch) };
+    if (!bundle) return { ...catalog, ready: false, hint: "Bundletool est introuvable. Mettez AppPublisher à jour ou installez bundletool." };
+    return { ...catalog, ready: true };
   }
 
   async avdSerial(t, name) {
@@ -185,8 +278,8 @@ class AndroidEmulator {
     let t = this.tools();
     if (!t.sdk || !["darwin", "linux"].includes(this.platform)) throw new Error("SDK Android ou système non compatible.");
     let name;
-    if (selection?.kind === "profile") {
-      const plan = selectProfileImage(t.sdk, profilePlan(selection.id, this.arch));
+    if (selection?.kind === "profile" || selection?.kind === "custom") {
+      const plan = await this.resolveProfile(t, selection);
       name = plan.name;
       if (!t.sdkmanager || !t.avdmanager) throw new Error("Installez Android SDK Command-line Tools depuis Android Studio.");
       const packages = [];
@@ -206,13 +299,22 @@ class AndroidEmulator {
       }
       if (!t.emulator || !t.adb || !fs.existsSync(imagePath)) throw new Error("Composants Android incomplets. Terminez leur installation dans le SDK Manager.");
       const avds = listAvds(await this.run(t.emulator, ["-list-avds"], { env: t.env }));
+      const customDirectory = plan.custom ? path.join(this.customRoot, name + ".avd") : null;
       if (!avds.includes(name)) {
         progress("Création du téléphone virtuel…");
         try {
-          await this.run(t.avdmanager, ["create", "avd", "-n", name, "-k", plan.image, "-d", plan.device], { env: t.env, input: "no\n" });
+          if (customDirectory) {
+            fs.mkdirSync(this.customRoot, { recursive: true, mode: 0o700 });
+            if (fs.existsSync(customDirectory)) throw new Error("Dossier du profil personnalisé déjà présent.");
+          }
+          await this.run(t.avdmanager, ["create", "avd", "-n", name, "-k", plan.image, "-d", plan.device,
+            ...(customDirectory ? ["-p", customDirectory] : [])], { env: t.env, input: "no\n" });
+          if (customDirectory) configureCustomDevice(this.customRoot, customDirectory, plan.custom, true);
         } catch {
           throw new Error("Ce modèle n'a pas pu être créé. Mettez à jour Android SDK Command-line Tools ou créez un téléphone dans Device Manager d'Android Studio, puis actualisez.");
         }
+      } else if (customDirectory) {
+        configureCustomDevice(this.customRoot, customDirectory, plan.custom, false);
       }
     } else if (selection?.kind === "existing" && validAvd(selection.id)) {
       name = selection.id;

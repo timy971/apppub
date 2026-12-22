@@ -343,6 +343,7 @@ export const webBridge: SystemBridge = {
     },
     async status() { return null; },
     async installTools() { throw new Error("Installation des outils Android indisponible dans l’aperçu Web."); },
+    async listImages() { throw new Error("Catalogue Android indisponible dans l’aperçu Web."); },
     async run() { throw new Error("Test Android indisponible dans l’aperçu Web."); },
     async history() { return []; },
     async control() { throw new Error("Test Android indisponible dans l’aperçu Web."); },

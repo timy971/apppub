@@ -7,6 +7,7 @@ import type { AndroidTestDevices, AndroidTestReport, AndroidTestSelection } from
 import { HistoryService } from "@/core/history/service";
 import type { Project, PublishRecord } from "@/core/types";
 import { AndroidTestLabPanel, AndroidTestHistory } from "./android-test-lab";
+import { AndroidDevicePicker, defaultCustom, validCustom } from "./android-device-picker";
 
 function androidTestError(reason: unknown, fallback: string): string {
   if (!(reason instanceof Error)) return fallback;
@@ -40,6 +41,9 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   const [devices, setDevices] = useState<AndroidTestDevices | null>(null);
   const [selection, setSelection] = useState("");
   const [busy, setBusy] = useState(false);
+  const [imageId, setImageId] = useState("");
+  const [custom, setCustom] = useState(defaultCustom);
+  const [loadingImages, setLoadingImages] = useState(false);
   const [loading, setLoading] = useState(false);
   const [installingTools, setInstallingTools] = useState(false);
   const [stage, setStage] = useState("");
@@ -84,10 +88,12 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
     try {
       const next = await bridge().androidTest.inspect();
       setDevices(next);
+      setImageId("");
       setSelection((previous) => {
         const choices = [
           ...next.devices.map((name) => `existing:${name}`),
           ...next.profiles.map((profile) => `profile:${profile.id}`),
+          ...(next.customAvailable ? ["custom:custom"] : []),
         ];
         return choices.includes(previous)
           ? previous
@@ -102,12 +108,16 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   }
 
   async function run() {
-    if (!record || !selection || !devices?.ready || building || busy || labBusy || activeReport || installingTools) return;
+    if (!record || !selection || !devices?.ready || building || busy || labBusy || activeReport || installingTools || loadingImages || loading) return;
     const separator = selection.indexOf(":");
     const kind = selection.slice(0, separator);
-    if (kind !== "existing" && kind !== "profile") return;
-    if (kind === "profile" && devices.profilesReady === false) return;
-    const target: AndroidTestSelection = { kind, id: selection.slice(separator + 1) };
+    if (!["existing", "profile", "custom"].includes(kind)) return;
+    if (kind !== "existing" && devices.profilesReady === false) return;
+    if (kind === "custom" && (!devices.customAvailable || !validCustom(custom))) return;
+    const id = selection.slice(separator + 1);
+    const image = imageId ? { imageId } : {};
+    const target: AndroidTestSelection = kind === "existing" ? { kind, id } :
+      kind === "custom" ? { kind, id: "custom", custom, ...image } : { kind: "profile", id, ...image };
     setBusy(true);
     setError("");
     setStage("Préparation du test…");
@@ -120,7 +130,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   }
 
   async function installTools() {
-    if (installingTools || busy || labBusy || building || activeReport) return;
+    if (installingTools || busy || labBusy || building || activeReport || loadingImages) return;
     setInstallingTools(true);
     setError("");
     try {
@@ -131,7 +141,21 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
     } finally { setInstallingTools(false); }
   }
 
-  const profileNeedsTools = selection.startsWith("profile:") && devices?.profilesReady === false;
+  async function listImages() {
+    if (loadingImages || busy || loading || building || installingTools || labBusy || activeReport) return;
+    setLoadingImages(true);
+    setError("");
+    try {
+      const images = await bridge().androidTest.listImages(project.id);
+      setDevices((previous) => previous ? { ...previous, images } : previous);
+      setImageId((previous) => images.some((image) => image.id === previous) ? previous : "");
+    } catch (reason) {
+      setError(androidTestError(reason, "Impossible de rechercher les versions Android."));
+    } finally { setLoadingImages(false); }
+  }
+
+  const profileNeedsTools = !selection.startsWith("existing:") && devices?.profilesReady === false;
+  const customInvalid = selection === "custom:custom" && !validCustom(custom);
 
   return (
     <Card id="android-test" className="scroll-mt-4 p-5 shadow-soft" aria-label="Tester sur un téléphone virtuel">
@@ -164,25 +188,10 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
               {devices.hint && <p className="rounded-lg border p-3 text-sm" role="status">{devices.hint}</p>}
               {devices.ready && (
                 <div className="space-y-2">
-                  <label htmlFor="android-test-device" className="text-sm font-medium">Appareil virtuel</label>
-                  <select
-                    id="android-test-device"
-                    className="w-full rounded-md border bg-background px-3 py-2 text-sm"
-                    value={selection}
-                    disabled={busy || loading || building || labBusy || installingTools}
-                    onChange={(event) => setSelection(event.target.value)}
-                  >
-                    {devices.devices.length > 0 && (
-                      <optgroup label="Appareils déjà créés">
-                        {devices.devices.map((name) => <option key={name} value={`existing:${name}`}>{name}</option>)}
-                      </optgroup>
-                    )}
-                    {devices.profiles.length > 0 && (
-                      <optgroup label={devices.profilesReady === false ? "Nouveaux modèles — installation des outils requise" : "Créer ou réutiliser un profil"}>
-                        {devices.profiles.map((profile) => <option key={profile.id} value={`profile:${profile.id}`}>{profile.label}</option>)}
-                      </optgroup>
-                    )}
-                  </select>
+                  <AndroidDevicePicker devices={devices} selection={selection} onSelection={setSelection}
+                    custom={custom} onCustom={setCustom} imageId={imageId} onImage={setImageId}
+                    disabled={busy || loading || building || labBusy || installingTools || loadingImages || !!activeReport}
+                    loadingImages={loadingImages} onListImages={() => void listImages()} />
                   <p className="text-xs text-muted-foreground">
                     AppPublisher réutilise une image Android compatible déjà téléchargée si possible.
                     Sinon, le premier démarrage peut nécessiter plusieurs Go.
@@ -204,11 +213,11 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
                 </div>
               )}
               <div className="flex flex-wrap gap-2">
-                <Button onClick={() => void run()} disabled={!devices.ready || !selection || busy || loading || building || labBusy || installingTools || profileNeedsTools || !!activeReport}>
+                <Button onClick={() => void run()} disabled={!devices.ready || !selection || busy || loading || building || labBusy || installingTools || loadingImages || profileNeedsTools || customInvalid || !!activeReport}>
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
                   {busy ? "Test en cours…" : "Installer et ouvrir l’application"}
                 </Button>
-                <Button variant="outline" disabled={busy || loading || building || labBusy || installingTools} onClick={() => void refresh()}>
+                <Button variant="outline" disabled={busy || loading || building || labBusy || installingTools || loadingImages} onClick={() => void refresh()}>
                   <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> Actualiser
                 </Button>
               </div>
@@ -219,7 +228,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
           {busy && <p role="status" aria-live="polite" className="rounded-lg bg-muted p-3 text-sm">{stage} Gardez AppPublisher ouvert.</p>}
           {error && <p role="alert" className="rounded-lg border border-danger/40 p-3 text-sm break-words">{error}</p>}
           {activeReport && (
-            <AndroidTestLabPanel key={activeReport.id} report={activeReport} disabled={busy || building}
+            <AndroidTestLabPanel key={activeReport.id} report={activeReport} disabled={busy || building || loadingImages}
               onBusy={setLabBusy} onRefresh={refreshHistory}
               onUpdated={(updated) => setReports((previous) => previous.map((report) => report.id === updated.id ? updated : report))} />
           )}
