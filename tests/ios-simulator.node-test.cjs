@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer, commandFailure, npmLockMismatch } = require("../electron/ios-simulator.cjs");
+const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer, commandFailure, npmLockMismatch, sourceRevision, sourceBuildEnvironment } = require("../electron/ios-simulator.cjs");
 
 const runtime = "com.apple.CoreSimulator.SimRuntime.iOS-18-5";
 const older = "com.apple.CoreSimulator.SimRuntime.iOS-17-5";
@@ -222,7 +222,7 @@ test("Xcode only accepts identified schemes and a simulator app inside derived o
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 
-function fixture({ web = false, failLaunch = false, failBuild = false, viewer = "device-hub", lockError, installError } = {}) {
+function fixture({ web = false, failLaunch = false, failBuild = false, viewer = "device-hub", lockError, installError, revisions = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-run-"));
   const source = path.join(root,"source"); fs.mkdirSync(source);
   const tmp = path.join(root,"temp"); fs.mkdirSync(tmp);
@@ -230,6 +230,7 @@ function fixture({ web = false, failLaunch = false, failBuild = false, viewer = 
   const data = rawCatalog();
   let activeId = uuid;
   const calls = [];
+  let revisionProbe = 0;
   if (web) fs.writeFileSync(path.join(source,"package.json"), JSON.stringify({name:"demo",scripts:{build:"vite build"}}));
   else fs.mkdirSync(path.join(source,"ios/App/App.xcodeproj"),{recursive:true});
   if (lockError) fs.writeFileSync(path.join(source, "package-lock.json"), '{"lockfileVersion":3}');
@@ -238,7 +239,14 @@ function fixture({ web = false, failLaunch = false, failBuild = false, viewer = 
     platform:"darwin", findDeveloper:() => xcode.developer, tempRoot:tmp, capacitorVersion:"8.5.0",
     analyze:() => ({ packageManager:"npm",webDir:"dist" }),
     run: async (cmd,args,opts) => {
-      calls.push({cmd,args,cwd:opts?.cwd});
+      calls.push({cmd,args,cwd:opts?.cwd,commit:opts?.env?.VITE_GIT_COMMIT_SHA});
+      if (cmd === "git") {
+        assert.equal(opts.cwd, source);
+        if (!revisions.length) throw Error("not a git repository");
+        if (args.includes("--show-toplevel")) return source;
+        if (args.includes("--verify")) return revisions[Math.min(revisionProbe, revisions.length - 1)];
+        if (args[0] === "status") { revisionProbe++; return ""; }
+      }
       if (cmd === "/usr/bin/xcrun") {
         assert.equal(args[0],"simctl");
         if(args[1] === "list") return JSON.stringify(data);
@@ -341,6 +349,33 @@ test("web-only project gets pinned Capacitor iOS and a new compatible iPad only 
   } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
 });
 
+test("clean source SHA reaches isolated web build; changed source is not attributed", async () => {
+  const sha = "a".repeat(40);
+  for (const [revisions, expected] of [[[sha, sha], sha], [[sha, "b".repeat(40)], undefined]]) {
+    const f = fixture({ web: true, revisions });
+    try {
+      await f.start({ kind: "existing", id: uuid });
+      const build = f.calls.find(c => c.cmd === "npm" && c.args[0] === "run" && c.args[1] === "build");
+      assert.equal(build.commit, expected);
+      assert.notEqual(build.cwd, f.source);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+test("source provenance rejects dirty or unrelated repositories and removes inherited CI metadata", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-source-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const child = path.join(root, "sub"); fs.mkdirSync(child);
+  const sha = "a".repeat(40);
+  const run = async (_cmd, args) => args.includes("--show-toplevel") ? root : args.includes("--verify") ? sha : "";
+  assert.equal(await sourceRevision(run, root, {}), sha);
+  assert.equal(await sourceRevision(run, child, {}), null);
+  const dirty = async (_cmd, args) => args[0] === "status" ? " M src/app.ts" : run(_cmd, args);
+  assert.equal(await sourceRevision(dirty, root, {}), null);
+  const env = { PATH: "path", VITE_GIT_COMMIT_SHA: "foreign", GITHUB_SHA: "foreign", VERCEL_GIT_COMMIT_SHA: "foreign" };
+  assert.deepEqual(sourceBuildEnvironment(env, null), { PATH: "path" });
+  assert.deepEqual(sourceBuildEnvironment(env, sha), { PATH: "path", VITE_GIT_COMMIT_SHA: sha });
+  assert.equal(env.VITE_GIT_COMMIT_SHA, "foreign");
+});
 test("stale npm lockfile is reconciled once exclusively in the isolated simulator source", async () => {
   const f = fixture({ web: true, lockError: lockFailure });
   try {
