@@ -164,6 +164,7 @@ contextBridge.exposeInMainWorld("appPublisher", {
 
   androidTest: {
     inspect: () => inv("android-test:inspect"),
+    installTools: (projectId) => inv("android-test:install-tools", projectId),
     status: () => inv("android-test:status"),
     run: (args) => inv("android-test:run", args),
     history: (projectId) => inv("android-test:history", projectId),

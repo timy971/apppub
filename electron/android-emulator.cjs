@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { execFile, spawn } = require("node:child_process");
-const { findSdkmanager } = require("./android-sdk-manager.cjs");
+const { findCommandTools, commandToolsArchive } = require("./android-command-tools.cjs");
 const { javaEnvironment } = require("./android-toolchain.cjs");
 const { isAndroidApplicationId } = require("./android-package-identity.cjs");
 
@@ -54,6 +54,30 @@ function profilePlan(id, arch = process.arch) {
   };
 }
 
+function selectProfileImage(sdk, plan) {
+  const root = path.join(sdk, "system-images");
+  const defaultPath = path.join(root, "android-" + API, "google_apis", plan.abi, "system.img");
+  if (fs.existsSync(defaultPath)) return { ...plan, imagePath: defaultPath };
+  let apis = [];
+  try {
+    apis = fs.readdirSync(root).map((name) => /^android-(\d+)$/.exec(name))
+      .filter(Boolean).map((match) => Number(match[1])).filter((api) => api >= 29).sort((a, b) => b - a);
+  } catch { /* No images yet: use the default image. */ }
+  for (const api of apis) {
+    for (const tag of ["google_apis", "google_apis_playstore"]) {
+      const imagePath = path.join(root, "android-" + api, tag, plan.abi, "system.img");
+      if (!fs.existsSync(imagePath)) continue;
+      return {
+        ...plan,
+        name: "AppPublisher_" + plan.device + "_API_" + api + "_" + plan.abi.replace(/-/g, "_") + (tag === "google_apis_playstore" ? "_Play" : ""),
+        image: "system-images;android-" + api + ";" + tag + ";" + plan.abi,
+        imagePath,
+      };
+    }
+  }
+  return { ...plan, imagePath: defaultPath };
+}
+
 function execute(command, args, { env, timeout = 60_000, input, encoding = "utf8" } = {}) {
   return new Promise((resolve, reject) => {
     const child = execFile(command, args, { env, timeout, encoding, maxBuffer: 16 * 1024 * 1024, shell: false },
@@ -96,8 +120,7 @@ class AndroidEmulator {
   tools() {
     const sdk = this.sdkPath();
     if (!sdk) return {};
-    const sdkmanager = findSdkmanager(sdk);
-    const avdmanager = sdkmanager && path.join(path.dirname(sdkmanager), "avdmanager");
+    const { sdkmanager, avdmanager } = findCommandTools(sdk);
     const emulator = path.join(sdk, "emulator", "emulator");
     const adb = path.join(sdk, "platform-tools", "adb");
     const exists = (p) => Boolean(p && fs.existsSync(p));
@@ -119,16 +142,16 @@ class AndroidEmulator {
     if (t.emulator && t.adb) {
       devices = listAvds(await this.run(t.emulator, ["-list-avds"], { env: t.env }));
     }
-    const profiles = t.sdkmanager && t.avdmanager
-      ? PROFILES.map(({ id, label }) => ({ id, label: `${label} · Android 15` }))
-      : [];
+    // Never hide supported profiles just because a prerequisite is missing.
+    // Existing AVDs remain immediately usable.
+    const profiles = PROFILES.map(({ id, label }) => ({ id, label }));
+    const profilesReady = Boolean(t.sdkmanager && t.avdmanager);
+    const canInstallTools = !profilesReady && Boolean(commandToolsArchive(this.platform, this.arch));
     const bundle = await this.bundletool();
-    if (!bundle) return { devices, profiles, ready: false, hint: "Bundletool est introuvable. Mettez AppPublisher à jour ou installez bundletool." };
-    return {
-      devices, profiles, ready: devices.length > 0 || profiles.length > 0,
-      hint: devices.length || profiles.length ? undefined :
-        "Dans Android Studio, installez Android Emulator, Platform-Tools et Android SDK Command-line Tools, puis créez un appareil dans Device Manager et actualisez.",
-    };
+    const setupHint = profilesReady ? undefined :
+      "Les outils de création de téléphones Android ne sont pas détectés. Installez-les pour créer ou réutiliser les autres modèles.";
+    if (!bundle) return { devices, profiles, profilesReady, canInstallTools, setupHint, ready: false, hint: "Bundletool est introuvable. Mettez AppPublisher à jour ou installez bundletool." };
+    return { devices, profiles, profilesReady, canInstallTools, setupHint, ready: true };
   }
 
   async avdSerial(t, name) {
@@ -163,13 +186,13 @@ class AndroidEmulator {
     if (!t.sdk || !["darwin", "linux"].includes(this.platform)) throw new Error("SDK Android ou système non compatible.");
     let name;
     if (selection?.kind === "profile") {
-      const plan = profilePlan(selection.id, this.arch);
+      const plan = selectProfileImage(t.sdk, profilePlan(selection.id, this.arch));
       name = plan.name;
       if (!t.sdkmanager || !t.avdmanager) throw new Error("Installez Android SDK Command-line Tools depuis Android Studio.");
       const packages = [];
       if (!t.emulator) packages.push("emulator");
       if (!t.adb) packages.push("platform-tools");
-      const imagePath = path.join(t.sdk, "system-images", `android-${API}`, "google_apis", plan.abi, "system.img");
+      const imagePath = plan.imagePath;
       if (!fs.existsSync(imagePath)) packages.push(plan.image);
       if (packages.length) {
         progress("Téléchargement des composants Android (cela peut prendre plusieurs minutes)…");
@@ -306,4 +329,4 @@ class AndroidEmulator {
   }
 }
 
-module.exports = { AndroidEmulator, listAvds, onlineEmulators, launcherComponents, profilePlan, validAvd, validSerial };
+module.exports = { AndroidEmulator, listAvds, onlineEmulators, launcherComponents, profilePlan, selectProfileImage, validAvd, validSerial };

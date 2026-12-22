@@ -41,6 +41,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   const [selection, setSelection] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [installingTools, setInstallingTools] = useState(false);
   const [stage, setStage] = useState("");
   const [error, setError] = useState("");
   const [reports, setReports] = useState<AndroidTestReport[]>([]);
@@ -101,10 +102,11 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   }
 
   async function run() {
-    if (!record || !selection || !devices?.ready || building || busy || labBusy || activeReport) return;
+    if (!record || !selection || !devices?.ready || building || busy || labBusy || activeReport || installingTools) return;
     const separator = selection.indexOf(":");
     const kind = selection.slice(0, separator);
     if (kind !== "existing" && kind !== "profile") return;
+    if (kind === "profile" && devices.profilesReady === false) return;
     const target: AndroidTestSelection = { kind, id: selection.slice(separator + 1) };
     setBusy(true);
     setError("");
@@ -116,6 +118,20 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
       setError(androidTestError(reason, "Le test Android n’a pas pu démarrer."));
     } finally { await refreshHistory(); setBusy(false); }
   }
+
+  async function installTools() {
+    if (installingTools || busy || labBusy || building || activeReport) return;
+    setInstallingTools(true);
+    setError("");
+    try {
+      const result = await bridge().androidTest.installTools(project.id);
+      if (!result.cancelled) await refresh();
+    } catch (reason) {
+      setError(androidTestError(reason, "Impossible d’installer les outils Android."));
+    } finally { setInstallingTools(false); }
+  }
+
+  const profileNeedsTools = selection.startsWith("profile:") && devices?.profilesReady === false;
 
   return (
     <Card id="android-test" className="scroll-mt-4 p-5 shadow-soft" aria-label="Tester sur un téléphone virtuel">
@@ -138,7 +154,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
       ) : (
         <div className="mt-4 space-y-3">
           {!devices && (
-            <Button onClick={() => void refresh()} disabled={loading || building || labBusy || busy}>
+            <Button onClick={() => void refresh()} disabled={loading || building || labBusy || busy || installingTools}>
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
               {loading ? "Recherche des appareils…" : "Choisir un téléphone"}
             </Button>
@@ -153,7 +169,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
                     id="android-test-device"
                     className="w-full rounded-md border bg-background px-3 py-2 text-sm"
                     value={selection}
-                    disabled={busy || loading || building || labBusy}
+                    disabled={busy || loading || building || labBusy || installingTools}
                     onChange={(event) => setSelection(event.target.value)}
                   >
                     {devices.devices.length > 0 && (
@@ -162,27 +178,42 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
                       </optgroup>
                     )}
                     {devices.profiles.length > 0 && (
-                      <optgroup label="Créer ou réutiliser un profil">
+                      <optgroup label={devices.profilesReady === false ? "Nouveaux modèles — installation des outils requise" : "Créer ou réutiliser un profil"}>
                         {devices.profiles.map((profile) => <option key={profile.id} value={`profile:${profile.id}`}>{profile.label}</option>)}
                       </optgroup>
                     )}
                   </select>
                   <p className="text-xs text-muted-foreground">
-                    Le premier démarrage peut nécessiter un téléchargement de plusieurs Go.
+                    AppPublisher réutilise une image Android compatible déjà téléchargée si possible.
+                    Sinon, le premier démarrage peut nécessiter plusieurs Go.
                     Le téléphone s'ouvrira dans une fenêtre séparée.
                   </p>
+                  {devices.setupHint && (
+                    <div className="space-y-2 rounded-lg border p-3 text-sm">
+                      <p className="font-medium">Créer d’autres modèles de téléphones</p>
+                      <p className="text-muted-foreground">{devices.setupHint}</p>
+                      {devices.canInstallTools ? (
+                        <Button size="sm" onClick={() => void installTools()} disabled={installingTools || loading || busy || building || labBusy || !!activeReport}>
+                          {installingTools && <Loader2 className="h-4 w-4 animate-spin" />}
+                          {installingTools ? "Installation des outils Android…" : "Installer les outils Android"}
+                        </Button>
+                      ) : <p className="text-xs">Dans Android Studio, ouvrez SDK Manager → SDK Tools et installez Android SDK Command-line Tools (latest), puis cliquez sur Actualiser.</p>}
+                      {activeReport && <p className="text-xs">Terminez d’abord le test en cours.</p>}
+                    </div>
+                  )}
                 </div>
               )}
               <div className="flex flex-wrap gap-2">
-                <Button onClick={() => void run()} disabled={!devices.ready || !selection || busy || loading || building || labBusy || !!activeReport}>
+                <Button onClick={() => void run()} disabled={!devices.ready || !selection || busy || loading || building || labBusy || installingTools || profileNeedsTools || !!activeReport}>
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
                   {busy ? "Test en cours…" : "Installer et ouvrir l’application"}
                 </Button>
-                <Button variant="outline" disabled={busy || loading || building || labBusy} onClick={() => void refresh()}>
+                <Button variant="outline" disabled={busy || loading || building || labBusy || installingTools} onClick={() => void refresh()}>
                   <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> Actualiser
                 </Button>
               </div>
               {activeReport && <p className="text-xs text-muted-foreground">Terminez le test en cours avant de tester un autre appareil. Fermez ensuite le téléphone virtuel si vous ne l’utilisez plus.</p>}
+              {profileNeedsTools && <p className="text-xs text-muted-foreground">Installez les outils Android pour rendre ce modèle disponible.</p>}
             </>
           )}
           {busy && <p role="status" aria-live="polite" className="rounded-lg bg-muted p-3 text-sm">{stage} Gardez AppPublisher ouvert.</p>}

@@ -85,6 +85,7 @@ const {
   oauthConfigFromStoredCredentials,
 } = require("./google-play-oauth.cjs");
 const { AndroidEmulator, profilePlan, validAvd } = require("./android-emulator.cjs");
+const { commandToolsArchive, findCommandTools, installCommandTools } = require("./android-command-tools.cjs");
 const { AndroidTestLab } = require("./android-test-lab.cjs");
 const { MacUpdateManager } = require("./update-manager.cjs");
 const { autoUpdater } = require("electron-updater");
@@ -2578,6 +2579,35 @@ function requireAndroidTestProject(projectId) {
     throw new Error("Projet de test introuvable.");
   }
 }
+ipcMain.handle("android-test:install-tools", async (_event, projectId) => {
+  requireAndroidTestProject(projectId);
+  if (androidTestProgress || androidTestLab.busy) throw new Error("Un test ou une installation est déjà en cours.");
+  const sdk = resolveAndroidSdkPath();
+  if (!sdk) throw new Error("Installez d'abord Android Studio et le SDK Android.");
+  if (findCommandTools(sdk).avdmanager) return { cancelled: false };
+  if (!commandToolsArchive()) throw new Error("Utilisez le SDK Manager d'Android Studio pour installer Android SDK Command-line Tools.");
+  androidTestProgress = { projectId, stage: "Installation des outils de création des appareils…" };
+  try {
+    const confirmation = await dialog.showMessageBox(mainWindow ?? undefined, {
+      type: "question",
+      title: "Installer les outils Android",
+      message: "Télécharger les outils officiels de création de téléphones virtuels ?",
+      detail: "En choisissant « J'accepte et j'installe », vous confirmez avoir lu et accepté les conditions de licence du SDK Android de Google (https://developer.android.com/studio#command-tools). Le téléchargement représente environ 160 à 185 Mo. AppPublisher vérifie l'empreinte officielle et conserve votre Pixel 8, les autres appareils et les outils déjà installés.",
+      buttons: ["J'accepte et j'installe", "Consulter la licence", "Annuler"],
+      defaultId: 1,
+      cancelId: 2,
+    });
+    if (confirmation.response === 1) {
+      await shell.openExternal("https://developer.android.com/studio#command-tools");
+      return { cancelled: true };
+    }
+    if (confirmation.response !== 0) return { cancelled: true };
+    await installCommandTools({ sdk });
+    return { cancelled: false };
+  } catch (error) {
+    throw new Error(redactSensitiveText(error?.message ?? String(error)).slice(-1200));
+  } finally { androidTestProgress = null; }
+});
 ipcMain.handle("android-test:history", (_event, projectId) => {
   requireAndroidTestProject(projectId);
   return androidTestLab.history(projectId);

@@ -340,6 +340,9 @@ export interface AndroidTestDevices {
   profiles: { id: string; label: string }[];
   ready: boolean;
   hint?: string;
+  profilesReady?: boolean;
+  canInstallTools?: boolean;
+  setupHint?: string;
 }
 
 export type AndroidTestCheck = "display" | "navigation" | "features" | "rotation" | "offline";
@@ -495,6 +498,7 @@ export interface SystemBridge {
 
   androidTest: {
     inspect(): Promise<AndroidTestDevices>;
+    installTools(projectId: string): Promise<{ cancelled: boolean }>;
     status(): Promise<{ projectId: string; stage: string } | null>;
     run(args: {
       projectId: string;
