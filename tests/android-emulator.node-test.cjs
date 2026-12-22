@@ -47,6 +47,7 @@ function fixture({
       installed = true; return "";
     }
     if (args.includes("dumpsys")) return `versionCode=${installedVersion} minSdk=23 targetSdk=36`;
+    if (args.includes("date")) return "1700000000\n";
     if (args.includes("resolve-activity")) {
       resolutionCount++;
       return resolveAfterRetry && resolutionCount === 1 ? "No activity found" : resolveOutput;
@@ -78,6 +79,7 @@ test("reuses the selected emulator, converts the exact AAB, installs split APKs 
   const result = await f.start();
   assert.equal(result.deviceName, "Test_Pixel");
   assert.equal(result.versionCode, 42);
+  assert.equal(result.startEpoch, 1700000000);
   assert.equal(f.commands.some((c) => c[0] === "launch"), false);
   const build = f.commands.find((c) => c.includes("build-apks"));
   assert.ok(build.includes("--bundle=/private/copy.aab"));

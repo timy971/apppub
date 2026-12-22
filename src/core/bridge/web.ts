@@ -343,6 +343,9 @@ export const webBridge: SystemBridge = {
     },
     async status() { return null; },
     async run() { throw new Error("Test Android indisponible dans l’aperçu Web."); },
+    async history() { return []; },
+    async control() { throw new Error("Test Android indisponible dans l’aperçu Web."); },
+    async revealCapture() { throw new Error("Capture Android indisponible dans l’aperçu Web."); },
   },
 
   aab: {

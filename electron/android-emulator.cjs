@@ -54,9 +54,9 @@ function profilePlan(id, arch = process.arch) {
   };
 }
 
-function execute(command, args, { env, timeout = 60_000, input } = {}) {
+function execute(command, args, { env, timeout = 60_000, input, encoding = "utf8" } = {}) {
   return new Promise((resolve, reject) => {
-    const child = execFile(command, args, { env, timeout, maxBuffer: 8 * 1024 * 1024, shell: false },
+    const child = execFile(command, args, { env, timeout, encoding, maxBuffer: 16 * 1024 * 1024, shell: false },
       (error, stdout, stderr) => {
         if (error) {
           const detail = `${stderr}\n${stdout}`.trim().slice(-1800);
@@ -265,11 +265,12 @@ class AndroidEmulator {
     }
   }
 
-  async test({ aabPath, packageName, versionCode, selection, progress = () => {} }) {
+  async test({ aabPath, packageName, versionCode, selection, progress = () => {}, onDeviceReady = () => {} }) {
     if (!isAndroidApplicationId(packageName) || !Number.isSafeInteger(versionCode)) throw new Error("Identité Android invalide.");
     const bundle = await this.bundletool();
     if (!bundle) throw new Error("Bundletool est introuvable.");
     const { t, serial, name } = await this.prepareDevice(selection, progress);
+    await onDeviceReady(name);
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "apppublisher-apks-"));
     const apks = path.join(temporary, "test.apks");
     try {
@@ -289,9 +290,16 @@ class AndroidEmulator {
       if (await this.avdSerial(t, name) !== serial) throw new Error("Le téléphone virtuel a été déconnecté.");
       const installed = await this.run(t.adb, ["-s", serial, "shell", "dumpsys", "package", packageName], { env: t.env });
       if (Number(installed.match(/\bversionCode=(\d+)\b/)?.[1]) !== versionCode) throw new Error("La version installée ne correspond pas au fichier à tester.");
+      // Capture the emulator clock before opening, so crash checks include startup.
+      let startEpoch = null;
+      try {
+        const clock = (await this.run(t.adb, ["-s", serial, "shell", "date", "+%s"], { env: t.env, timeout: 10000 })).trim();
+        if (/^\d{10}$/.test(clock)) startEpoch = Number(clock);
+      } catch { /* The app can still be tested manually if the clock is unavailable. */ }
       progress("Ouverture de l'application…");
       await this.openApp(t, serial, name, packageName);
-      return { deviceName: name, packageName, versionCode };
+      return { deviceName: name, packageName, versionCode, serial, startEpoch,
+        installedAt: installed.match(/\blastUpdateTime=([^\r\n]+)/)?.[1]?.trim() ?? null };
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });
     }

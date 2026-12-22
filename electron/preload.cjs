@@ -166,6 +166,9 @@ contextBridge.exposeInMainWorld("appPublisher", {
     inspect: () => inv("android-test:inspect"),
     status: () => inv("android-test:status"),
     run: (args) => inv("android-test:run", args),
+    history: (projectId) => inv("android-test:history", projectId),
+    control: (args) => inv("android-test:control", args),
+    revealCapture: (args) => inv("android-test:reveal-capture", args),
   },
 
   aab: {

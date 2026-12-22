@@ -124,6 +124,9 @@ export const electronBridge: SystemBridge = {
     inspect: () => ensure().androidTest.inspect(),
     status: () => ensure().androidTest.status(),
     run: (args) => ensure().androidTest.run(args),
+    history: (projectId) => ensure().androidTest.history(projectId),
+    control: (args) => ensure().androidTest.control(args),
+    revealCapture: (args) => ensure().androidTest.revealCapture(args),
   },
 
   aab: {

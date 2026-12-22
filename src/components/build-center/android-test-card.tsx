@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Loader2, RefreshCw, Smartphone } from "lucide-react";
-import { Link } from "@tanstack/react-router";
+import { Loader2, RefreshCw, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { bridge } from "@/core/bridge";
-import type { AndroidTestDevices, AndroidTestResult, AndroidTestSelection } from "@/core/bridge/types";
+import type { AndroidTestDevices, AndroidTestReport, AndroidTestSelection } from "@/core/bridge/types";
 import { HistoryService } from "@/core/history/service";
 import type { Project, PublishRecord } from "@/core/types";
+import { AndroidTestLabPanel, AndroidTestHistory } from "./android-test-lab";
 
 function androidTestError(reason: unknown, fallback: string): string {
   if (!(reason instanceof Error)) return fallback;
@@ -43,8 +43,26 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   const [loading, setLoading] = useState(false);
   const [stage, setStage] = useState("");
   const [error, setError] = useState("");
-  const [result, setResult] = useState<Extract<AndroidTestResult, { cancelled: false }> | null>(null);
-  const [verified, setVerified] = useState(false);
+  const [reports, setReports] = useState<AndroidTestReport[]>([]);
+  const [labBusy, setLabBusy] = useState(false);
+  const activeReport = reports.find((report) => report.active && report.recordId === record?.id);
+
+  async function refreshHistory() {
+    try { setReports(await bridge().androidTest.history(project.id)); }
+    catch (reason) { setError(androidTestError(reason, "Impossible de charger l’historique des tests.")); }
+  }
+
+  useEffect(() => {
+    let active = true;
+    if (bridge().runtime === "electron") {
+      void bridge().androidTest.history(project.id).then((next) => {
+        if (active) setReports(next);
+      }).catch((reason) => {
+        if (active) setError(androidTestError(reason, "Impossible de charger l’historique des tests."));
+      });
+    }
+    return () => { active = false; };
+  }, [project.id]);
 
   useEffect(() => {
     if (!busy) return;
@@ -83,22 +101,20 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
   }
 
   async function run() {
-    if (!record || !selection || !devices?.ready || building || busy) return;
+    if (!record || !selection || !devices?.ready || building || busy || labBusy || activeReport) return;
     const separator = selection.indexOf(":");
     const kind = selection.slice(0, separator);
     if (kind !== "existing" && kind !== "profile") return;
     const target: AndroidTestSelection = { kind, id: selection.slice(separator + 1) };
     setBusy(true);
-    setVerified(false);
-    setResult(null);
     setError("");
     setStage("Préparation du test…");
     try {
       const next = await bridge().androidTest.run({ projectId: project.id, recordId: record.id, selection: target });
-      if (!next.cancelled) setResult(next);
+      if (!next.cancelled) setReports((previous) => [next.report, ...previous.map((report) => ({ ...report, active: false }))]);
     } catch (reason) {
       setError(androidTestError(reason, "Le test Android n’a pas pu démarrer."));
-    } finally { setBusy(false); }
+    } finally { await refreshHistory(); setBusy(false); }
   }
 
   return (
@@ -122,7 +138,7 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
       ) : (
         <div className="mt-4 space-y-3">
           {!devices && (
-            <Button onClick={() => void refresh()} disabled={loading || building}>
+            <Button onClick={() => void refresh()} disabled={loading || building || labBusy || busy}>
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
               {loading ? "Recherche des appareils…" : "Choisir un téléphone"}
             </Button>
@@ -137,8 +153,8 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
                     id="android-test-device"
                     className="w-full rounded-md border bg-background px-3 py-2 text-sm"
                     value={selection}
-                    disabled={busy || loading || building}
-                    onChange={(event) => { setSelection(event.target.value); setResult(null); setVerified(false); }}
+                    disabled={busy || loading || building || labBusy}
+                    onChange={(event) => setSelection(event.target.value)}
                   >
                     {devices.devices.length > 0 && (
                       <optgroup label="Appareils déjà créés">
@@ -158,35 +174,28 @@ function TestPanel({ project, record, building }: { project: Project; record?: P
                 </div>
               )}
               <div className="flex flex-wrap gap-2">
-                <Button onClick={() => void run()} disabled={!devices.ready || !selection || busy || loading || building}>
+                <Button onClick={() => void run()} disabled={!devices.ready || !selection || busy || loading || building || labBusy || !!activeReport}>
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
                   {busy ? "Test en cours…" : "Installer et ouvrir l’application"}
                 </Button>
-                <Button variant="outline" disabled={busy || loading || building} onClick={() => void refresh()}>
+                <Button variant="outline" disabled={busy || loading || building || labBusy} onClick={() => void refresh()}>
                   <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /> Actualiser
                 </Button>
               </div>
+              {activeReport && <p className="text-xs text-muted-foreground">Terminez le test en cours avant de tester un autre appareil. Fermez ensuite le téléphone virtuel si vous ne l’utilisez plus.</p>}
             </>
           )}
           {busy && <p role="status" aria-live="polite" className="rounded-lg bg-muted p-3 text-sm">{stage} Gardez AppPublisher ouvert.</p>}
           {error && <p role="alert" className="rounded-lg border border-danger/40 p-3 text-sm break-words">{error}</p>}
-          {result && (
-            <div className="space-y-3 rounded-xl border p-4">
-              <h3 className="flex items-center gap-2 font-semibold"><CheckCircle2 className="h-5 w-5 text-primary" /> {verified ? "Test manuel confirmé" : "Application ouverte — à vous de jouer"}</h3>
-              <p className="text-sm text-muted-foreground">
-                v{result.versionName} · build {result.versionCode} · {result.deviceName}. Vérifiez les écrans, la navigation et les fonctions principales.
-                La copie utilise une signature de test : certaines fonctions liées à la signature Google Play peuvent différer.
-              </p>
-              <label className="flex items-start gap-2 text-sm">
-                <input type="checkbox" className="mt-1" checked={verified} onChange={(event) => setVerified(event.target.checked)} />
-                J’ai testé cette version et elle fonctionne.
-              </label>
-              {verified && <Button asChild><Link to="/publish">Continuer vers la publication</Link></Button>}
-            </div>
+          {activeReport && (
+            <AndroidTestLabPanel key={activeReport.id} report={activeReport} disabled={busy || building}
+              onBusy={setLabBusy} onRefresh={refreshHistory}
+              onUpdated={(updated) => setReports((previous) => previous.map((report) => report.id === updated.id ? updated : report))} />
           )}
           <p className="text-xs text-muted-foreground">Test facultatif, local et manuel. Aucun envoi vers Google Play. Ne remplace pas un test sur un vrai téléphone.</p>
         </div>
       )}
+      {reports.length > 0 && <div className="mt-3"><AndroidTestHistory reports={reports} recordId={record?.id} artifactSha256={record?.aabValidation?.artifactSha256} /></div>}
     </Card>
   );
 }

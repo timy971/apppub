@@ -342,6 +342,34 @@ export interface AndroidTestDevices {
   hint?: string;
 }
 
+export type AndroidTestCheck = "display" | "navigation" | "features" | "rotation" | "offline";
+export type AndroidTestCheckState = "untested" | "pass" | "fail";
+export type AndroidTestChecklist = Record<AndroidTestCheck, AndroidTestCheckState>;
+export type AndroidTestAction =
+  | "capture" | "crashes" | "rotate-0" | "rotate-90" | "rotation-original"
+  | "offline" | "slow" | "network-original" | "checklist" | "finish";
+
+export interface AndroidTestReport {
+  id: string;
+  projectId: string;
+  recordId: string;
+  deviceName: string;
+  packageName: string;
+  versionName: string;
+  versionCode: number;
+  artifactSha256: string;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt?: string;
+  active: boolean;
+  restorePending: boolean;
+  checklist: AndroidTestChecklist;
+  screenshots: { id: string; createdAt: string }[];
+  network: "original" | "offline" | "slow";
+  rotation: "original" | "rotate-0" | "rotate-90";
+  crashCheck: { crashes: number; anrs: number; checkedAt: string } | null;
+}
+
 export type AndroidTestResult =
   | { cancelled: true }
   | {
@@ -351,6 +379,7 @@ export type AndroidTestResult =
       versionCode: number;
       versionName: string;
       artifactSha256: string;
+      report: AndroidTestReport;
     };
 
 export interface SystemBridge {
@@ -472,6 +501,14 @@ export interface SystemBridge {
       recordId: string;
       selection: AndroidTestSelection;
     }): Promise<AndroidTestResult>;
+    history(projectId: string): Promise<AndroidTestReport[]>;
+    control(args: {
+      projectId: string;
+      sessionId: string;
+      action: AndroidTestAction;
+      checklist?: AndroidTestChecklist;
+    }): Promise<AndroidTestReport>;
+    revealCapture(args: { projectId: string; sessionId: string; screenshotId: string }): Promise<void>;
   };
 
   aab: {

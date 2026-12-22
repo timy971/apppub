@@ -85,6 +85,7 @@ const {
   oauthConfigFromStoredCredentials,
 } = require("./google-play-oauth.cjs");
 const { AndroidEmulator, profilePlan, validAvd } = require("./android-emulator.cjs");
+const { AndroidTestLab } = require("./android-test-lab.cjs");
 const { MacUpdateManager } = require("./update-manager.cjs");
 const { autoUpdater } = require("electron-updater");
 
@@ -2561,12 +2562,38 @@ const androidEmulator = new AndroidEmulator({
   sdkPath: resolveAndroidSdkPath,
   bundletool: resolveTestBundletool,
 });
+const androidTestLab = new AndroidTestLab({
+  emulator: androidEmulator,
+  root: path.join(app.getPath("userData"), "android-test-reports"),
+  reveal: (file) => shell.showItemInFolder(file),
+});
 let androidTestProgress = null;
 
 ipcMain.handle("android-test:inspect", () => androidEmulator.inspect());
 ipcMain.handle("android-test:status", () => androidTestProgress);
+function requireAndroidTestProject(projectId) {
+  const projects = durableStore.get("projects");
+  if (typeof projectId !== "string" || !projects.ok || !Array.isArray(projects.value) ||
+      !projects.value.some((project) => project?.id === projectId)) {
+    throw new Error("Projet de test introuvable.");
+  }
+}
+ipcMain.handle("android-test:history", (_event, projectId) => {
+  requireAndroidTestProject(projectId);
+  return androidTestLab.history(projectId);
+});
+ipcMain.handle("android-test:control", async (_event, args) => {
+  requireAndroidTestProject(args?.projectId);
+  if (androidTestProgress) throw new Error("Une installation de test est en cours.");
+  try { return await androidTestLab.control(args); }
+  catch (error) { throw new Error(redactSensitiveText(error?.message ?? String(error)).slice(-1200)); }
+});
+ipcMain.handle("android-test:reveal-capture", (_event, args) => {
+  requireAndroidTestProject(args?.projectId);
+  androidTestLab.revealCapture(args.projectId, args.sessionId, args.screenshotId);
+});
 ipcMain.handle("android-test:run", async (_event, args) => {
-  if (androidTestProgress) throw new Error("Un test Android est déjà en cours.");
+  if (androidTestProgress || androidTestLab.busy) throw new Error("Un test Android est déjà en cours.");
   if (typeof args?.projectId !== "string" || typeof args?.recordId !== "string") {
     throw new Error("Sélectionnez un fichier Android enregistré.");
   }
@@ -2619,14 +2646,21 @@ ipcMain.handle("android-test:run", async (_event, args) => {
       cancelId: 1,
     });
     if (confirmation.response !== 0) return { cancelled: true };
+    await androidTestLab.finishActive();
     const result = await androidEmulator.test({
       aabPath: snapshot,
       packageName,
       versionCode: archive.versionCode,
       selection,
+      onDeviceReady: (deviceName) => androidTestLab.recoverDevice(deviceName),
       progress: (stage) => { androidTestProgress = { projectId: project.id, stage }; },
     });
-    return { ...result, artifactSha256, versionName: archive.versionName, cancelled: false };
+    const report = androidTestLab.begin({
+      ...result, projectId: project.id, recordId: record.id,
+      artifactSha256, versionName: archive.versionName,
+    });
+    return { deviceName: result.deviceName, packageName, versionCode: result.versionCode,
+      artifactSha256, versionName: archive.versionName, report, cancelled: false };
   } catch (error) {
     throw new Error(redactSensitiveText(error?.message ?? String(error)).slice(-2200));
   } finally {
