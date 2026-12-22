@@ -183,6 +183,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
                 : `Vous pouvez tester l’application dans ${result.viewer === "device-hub" ? "Device Hub" : "Simulator"}. Si nécessaire, sélectionnez l’appareil indiqué.`}
               {" "}Le lancement ne valide pas ses fonctionnalités.
             </p>
+            {result.lockReconciled && <p className="mt-2 text-xs text-muted-foreground" role="status">Le fichier de dépendances npm était désynchronisé. Il a été recalculé dans la copie de test uniquement ; le projet d’origine est inchangé. Le test utilise ces dépendances résolues, pas nécessairement les versions exactes de l’ancien fichier de verrouillage.</p>}
           </div>}
           <p className="text-xs text-muted-foreground">Build Debug local dans une copie temporaire. Pas de publication ni de signature de distribution. Testez aussi les fonctions matérielles sur un vrai iPhone.</p>
         </div>

@@ -437,7 +437,7 @@ export type IosTestSelection =
   | { kind: "existing"; id: string }
   | { kind: "profile"; id: string; runtimeId: string };
 export type IosTestResult = { cancelled: true } |
-  { cancelled: false; deviceName: string; runtime: string; bundleId: string; viewer?: IosSimulatorViewer; viewerOpened?: boolean };
+  { cancelled: false; deviceName: string; runtime: string; bundleId: string; viewer?: IosSimulatorViewer; viewerOpened?: boolean; lockReconciled?: boolean };
 
 export interface SystemBridge {
   readonly runtime: "electron" | "web";

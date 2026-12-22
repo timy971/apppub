@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer } = require("../electron/ios-simulator.cjs");
+const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer, commandFailure, npmLockMismatch } = require("../electron/ios-simulator.cjs");
 
 const runtime = "com.apple.CoreSimulator.SimRuntime.iOS-18-5";
 const older = "com.apple.CoreSimulator.SimRuntime.iOS-17-5";
@@ -29,6 +29,18 @@ function rawCatalog() {
     ] },
   };
 }
+
+const lockFailure = "npm error code EUSAGE\nnpm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync. Please update your lock file with `npm install` before continuing.\nnpm error Missing: demo@1.2.3 from lock file";
+test("npm diagnostics preserve the actual cause instead of the usage help", () => {
+  const err = commandFailure("npm", 1, lockFailure + "\nnpm error Usage:\n" + ("npm error option details\n".repeat(200)) + "npm error A complete log of this run can be found in: npm.log", "");
+  assert.match(err.message, /code EUSAGE/);
+  assert.match(err.message, /Missing: demo/);
+  assert.doesNotMatch(err.message, /option details/);
+  assert.equal(err.npmLockMismatch, true);
+  assert.equal(npmLockMismatch("npm error code ERESOLVE\nnpm error unable to resolve dependency tree"), false);
+  assert.equal(npmLockMismatch("npm error code ENETUNREACH"), false);
+  assert.equal(npmLockMismatch("npm error code EUSAGE\nnpm error Invalid option"), false);
+});
 
 test("catalogue includes available iPhone/iPad types and renamed simulators, not watches or missing runtimes", () => {
   const result = parseCatalog(rawCatalog());
@@ -210,7 +222,7 @@ test("Xcode only accepts identified schemes and a simulator app inside derived o
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 
-function fixture({ web = false, failLaunch = false, failBuild = false, viewer = "device-hub" } = {}) {
+function fixture({ web = false, failLaunch = false, failBuild = false, viewer = "device-hub", lockError, installError } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-run-"));
   const source = path.join(root,"source"); fs.mkdirSync(source);
   const tmp = path.join(root,"temp"); fs.mkdirSync(tmp);
@@ -220,6 +232,7 @@ function fixture({ web = false, failLaunch = false, failBuild = false, viewer = 
   const calls = [];
   if (web) fs.writeFileSync(path.join(source,"package.json"), JSON.stringify({name:"demo",scripts:{build:"vite build"}}));
   else fs.mkdirSync(path.join(source,"ios/App/App.xcodeproj"),{recursive:true});
+  if (lockError) fs.writeFileSync(path.join(source, "package-lock.json"), '{"lockfileVersion":3}');
   fs.writeFileSync(path.join(source,"original.txt"),"untouched");
   const emulator = new IosSimulator({
     platform:"darwin", findDeveloper:() => xcode.developer, tempRoot:tmp, capacitorVersion:"8.5.0",
@@ -242,6 +255,11 @@ function fixture({ web = false, failLaunch = false, failBuild = false, viewer = 
       }
       if(cmd === "npm") {
         assert.notEqual(opts.cwd,source);
+        if (args[0] === "ci" && lockError) throw new Error(lockError);
+        if (args[0] === "install" && !args.includes("@capacitor/ios@8.5.0") && lockError) {
+          if (installError) throw new Error(installError);
+          fs.writeFileSync(path.join(opts.cwd, "package-lock.json"), '{"reconciled":true}');
+        }
         if(args[0] === "install" && args.includes("@capacitor/ios@8.5.0")) {
           for (const name of ["core","cli","ios"]) {
             const folder = path.join(opts.cwd,"node_modules/@capacitor",name); fs.mkdirSync(folder,{recursive:true});
@@ -311,6 +329,29 @@ test("web-only project gets pinned Capacitor iOS and a new compatible iPad only 
     assert.equal(fs.existsSync(path.join(f.source,"node_modules")),false);
     assert.deepEqual(fs.readdirSync(f.tmp),[]);
   } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
+});
+
+test("stale npm lockfile is reconciled once exclusively in the isolated simulator source", async () => {
+  const f = fixture({ web: true, lockError: lockFailure });
+  try {
+    const result = await f.start({ kind: "existing", id: uuid });
+    assert.equal(result.lockReconciled, true);
+    assert.deepEqual(f.calls.filter(c=>c.cmd==="npm").map(c=>c.args[0]), ["ci", "install", "install", "run"]);
+    assert.equal(fs.readFileSync(path.join(f.source, "package-lock.json"), "utf8"), '{"lockfileVersion":3}');
+    assert.deepEqual(fs.readdirSync(f.tmp), []);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("npm network and dependency conflicts are not bypassed and a failed fallback stops the test", async () => {
+  for (const options of [{ lockError: "npm error code ENETUNREACH" }, { lockError: "npm error code ERESOLVE" }, { lockError: lockFailure, installError: "npm error code ERESOLVE" }]) {
+    const f = fixture({ web: true, ...options });
+    try {
+      await assert.rejects(f.start({ kind: "existing", id: uuid }), /ENETUNREACH|ERESOLVE/);
+      assert.equal(f.calls.filter(c=>c.cmd==="npm").length, options.installError ? 2 : 1);
+      assert.equal(f.calls.some(c=>c.args[1] === "launch"), false);
+      assert.deepEqual(fs.readdirSync(f.tmp), []);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
 });
 
 test("build or launch errors never claim success, and clean the temporary copy", async () => {

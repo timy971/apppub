@@ -66,6 +66,34 @@ function resolveSelection(catalog, selection) {
   throw new Error("Cet iPhone ou iPad n'est plus disponible. Actualisez le catalogue.");
 }
 
+function npmLockMismatch(message) {
+  // Retry only the specific frozen-lockfile error, not network, script,
+  // authentication, or peer dependency errors.
+  const text = String(message ?? "").replace(/\x1b\[[0-9;]*m/g, "");
+  return /(?:npm ci|clean-install).*?(?:package\.json|package-lock\.json).*?(?:in sync|lockfileVersion)/is.test(text) ||
+    /(?:can only install packages with an existing|can only install with an existing).*?(?:package-lock\.json|npm-shrinkwrap\.json)/is.test(text);
+}
+
+function commandFailure(command, code, stderr, stdout) {
+  const clean = (stderr + "\n" + stdout).replace(/\x1b\[[0-9;]*m/g, "").trim();
+  let detail = clean;
+  if (path.basename(command) === "npm") {
+    // npm appends several screens of usage help to EUSAGE errors. Keep the
+    // cause at the beginning instead of reporting only the help at the end.
+    const lines = clean.split(/\r?\n/);
+    const usage = lines.findIndex(line => /^npm (?:error|ERR!)\s+(?:Usage:|Clean install a project|Options:)/i.test(line));
+    if (usage > 0) {
+      const first = lines.slice(0, usage).filter(line => !/^npm (?:warn|WARN)\b/i.test(line)).join("\n").trim();
+      const log = lines.findLast(line => /complete log of this run can be found/i.test(line));
+      if (first) detail = first + (log ? "\n" + log : "");
+    }
+  }
+  if (detail.length > 2200) detail = detail.slice(0, 1000) + "\n…\n" + detail.slice(-1150);
+  const error = new Error(detail || "Commande terminée avec le code " + code);
+  error.npmLockMismatch = path.basename(command) === "npm" && npmLockMismatch(clean);
+  return error;
+}
+
 function execute(command, args, { cwd, env, timeout = 120000 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, env, shell: false, detached: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -82,7 +110,7 @@ function execute(command, args, { cwd, env, timeout = 120000 } = {}) {
     child.once("close", code => {
       clearTimeout(timer);
       if (expired) reject(new Error("Le délai maximal de cette étape a été dépassé."));
-      else if (code !== 0) reject(new Error((stderr + "\n" + stdout).trim().slice(-3000) || "Commande terminée avec le code " + code));
+      else if (code !== 0) reject(commandFailure(command, code, stderr, stdout));
       else resolve(stdout);
     });
   });
@@ -337,7 +365,16 @@ class IosSimulator {
     progress("Installation des dépendances dans la copie temporaire…");
     const install = manager === "npm" && (fs.existsSync(path.join(copy, "package-lock.json")) || fs.existsSync(path.join(copy, "npm-shrinkwrap.json")))
       ? ["npm", ["ci", "--include=dev", "--no-audit", "--no-fund"]] : packageCommand(manager, "install");
-    await run(...install);
+    let lockReconciled = false;
+    try {
+      await run(...install);
+    } catch (error) {
+      if (install[0] !== "npm" || install[1][0] !== "ci" ||
+          !(error?.npmLockMismatch === true || npmLockMismatch(error?.message))) throw error;
+      progress("Fichier de dépendances désynchronisé : mise à jour dans la copie de test uniquement…");
+      await run(...packageCommand("npm", "install"));
+      lockReconciled = true;
+    }
     const installedVersion = (name) => {
       try { return readJson(path.join(copy, "node_modules", "@capacitor", name, "package.json")).version; } catch { return undefined; }
     };
@@ -366,6 +403,7 @@ class IosSimulator {
       await run(node, [cap, "add", "ios", ...manager]);
     }
     await run(node, [cap, "sync", "ios"]);
+    return { lockReconciled };
   }
   async test({ project, source, selection, progress }) {
     const t = await this.tools();
@@ -377,7 +415,7 @@ class IosSimulator {
       const derived = path.join(directory, "derived");
       progress("Création d'une copie isolée du projet…");
       await copyProject(source, copy);
-      await this.prepareSource(project, copy, t, progress);
+      const preparation = await this.prepareSource(project, copy, t, progress);
       const choices = findContainer(copy);
       const device = await this.prepareDevice(t, selection, progress);
       progress("Recherche du schéma Xcode…");
@@ -399,8 +437,9 @@ class IosSimulator {
       if (!launched.trim().startsWith(bundle + ":") || !/:[ \t]*\d+\s*$/.test(launched)) throw new Error("L'application est installée, mais son lancement n'a pas pu être confirmé.");
       progress("Ouverture de la fenêtre du simulateur Apple…");
       const viewer = await this.openViewer(t, device.id);
-      return { deviceName: device.name, runtime: device.runtime, bundleId: bundle, ...viewer };
+      return { deviceName: device.name, runtime: device.runtime, bundleId: bundle, ...viewer,
+        ...(preparation?.lockReconciled ? { lockReconciled: true } : {}) };
     } finally { await fs.promises.rm(directory, { recursive: true, force: true }); }
   }
 }
-module.exports = { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer };
+module.exports = { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer, commandFailure, npmLockMismatch };
