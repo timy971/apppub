@@ -23,6 +23,8 @@ import { LogConsole } from "./log-console";
 import { ResultCard } from "./result-card";
 import { BuildArtifactsCard } from "./build-artifacts-card";
 import { AndroidTestCard } from "./android-test-card";
+import { IosTestCard } from "./ios-test-card";
+import { Button } from "@/components/ui/button";
 import { BuildErrorPanel } from "./error-panel";
 import { LiveStatus } from "./live-status";
 import { BuildTips } from "./build-tips";
@@ -55,6 +57,8 @@ export function BuildCenter({ project }: Props) {
   );
   const [androidCreateOpen, setAndroidCreateOpen] = useState(false);
   const [preflightRevision, setPreflightRevision] = useState(0);
+  const [testPlatform, setTestPlatform] = useState<"android" | "ios">("android");
+  const [iosBusy, setIosBusy] = useState(false);
 
   // Chronomètre à 1Hz — suffit pour l'affichage humain, économe en CPU.
   useEffect(() => {
@@ -190,6 +194,10 @@ export function BuildCenter({ project }: Props) {
       });
       return;
     }
+    if (iosBusy || await bridge().iosTest.status()) {
+      toast.error("Un test iOS est en cours. Attendez la fin de la compilation.");
+      return;
+    }
     if (settings.autoBackupEnabled) {
       try {
         await BackupService.create(project, "build");
@@ -206,7 +214,7 @@ export function BuildCenter({ project }: Props) {
     const r = new OperationRunner(createAndroidBuildOperation(project));
     setRunner(r);
     void r.run();
-  }, [project, settings.autoBackupEnabled]);
+  }, [project, settings.autoBackupEnabled, iosBusy]);
 
   const cancel = useCallback(() => {
     runner?.cancel();
@@ -228,17 +236,31 @@ export function BuildCenter({ project }: Props) {
         onStart={start}
         onCancel={cancel}
         onReset={reset}
-        canStart={preflightReady}
+        canStart={preflightReady && !iosBusy}
         canInitializeAndroid={androidInitializationAvailable}
         onInitializeAndroid={() => setAndroidCreateOpen(true)}
       />
 
       <BuildArtifactsCard project={project} revision={`${snap.id}:${snap.status}:${artifactRevision}`} />
-      <AndroidTestCard
-        project={project}
-        revision={`${snap.id}:${snap.status}:${artifactRevision}`}
-        building={snap.status === "running"}
-      />
+      <section className="space-y-2" aria-label="Tester mon application">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">Tester mon application</h2>
+          <div className="flex gap-1" role="group" aria-label="Plateforme de test">
+            <Button size="sm" variant={testPlatform === "android" ? "default" : "outline"} aria-pressed={testPlatform === "android"} onClick={() => setTestPlatform("android")}>Android</Button>
+            <Button size="sm" variant={testPlatform === "ios" ? "default" : "outline"} aria-pressed={testPlatform === "ios"} onClick={() => setTestPlatform("ios")}>iOS / iPadOS</Button>
+          </div>
+        </div>
+        <div hidden={testPlatform !== "android"}>
+          <AndroidTestCard
+            project={project}
+            revision={`${snap.id}:${snap.status}:${artifactRevision}`}
+            building={snap.status === "running" || iosBusy}
+          />
+        </div>
+        <div hidden={testPlatform !== "ios"}>
+          <IosTestCard key={project.id} project={project} building={snap.status === "running"} onBusyChange={setIosBusy} />
+        </div>
+      </section>
 
       <div
         className={

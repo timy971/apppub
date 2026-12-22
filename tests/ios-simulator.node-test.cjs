@@ -1,0 +1,219 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId } = require("../electron/ios-simulator.cjs");
+
+const runtime = "com.apple.CoreSimulator.SimRuntime.iOS-18-5";
+const older = "com.apple.CoreSimulator.SimRuntime.iOS-17-5";
+const watch = "com.apple.CoreSimulator.SimRuntime.watchOS-11-0";
+const phone = "com.apple.CoreSimulator.SimDeviceType.iPhone-16";
+const ipad = "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4";
+const wrong = "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10";
+const uuid = "11111111-2222-3333-4444-555555555555";
+const newUuid = "66666666-7777-8888-9999-000000000000";
+const type = (identifier, name, minRuntimeVersion = 18 * 65536) => ({ identifier, name, minRuntimeVersion, maxRuntimeVersion: 999 * 65536 });
+function rawCatalog() {
+  return {
+    runtimes: [
+      { identifier: runtime, name: "iOS 18.5", version: "18.5", isAvailable: true, supportedDeviceTypes: [{ identifier: phone }, { identifier: ipad }, { identifier: wrong }] },
+      { identifier: older, name: "iOS 17.5", version: "17.5", isAvailable: false },
+      { identifier: watch, name: "watchOS", version: "11.0", isAvailable: true },
+    ],
+    devicetypes: [type(phone, "iPhone 16"), type(ipad, "iPad Pro 13-inch"), type(wrong, "Apple Watch")],
+    devices: { [runtime]: [
+      { udid: uuid, name: "Mon iPhone", deviceTypeIdentifier: phone, isAvailable: true, state: "Shutdown" },
+      { udid: newUuid, name: "Apple Watch", deviceTypeIdentifier: wrong, isAvailable: true, state: "Booted" },
+      { udid: "bad", name: "iPhone 16", deviceTypeIdentifier: phone, isAvailable: true },
+    ] },
+  };
+}
+
+test("catalogue includes available iPhone/iPad types and renamed simulators, not watches or missing runtimes", () => {
+  const result = parseCatalog(rawCatalog());
+  assert.deepEqual(result.runtimes.map(r => r.id), [runtime]);
+  assert.deepEqual(result.profiles.map(r => [r.id, r.family]), [[phone, "iphone"], [ipad, "ipad"]]);
+  assert.deepEqual(result.devices.map(d => d.id), [uuid]);
+  assert.equal(resolveSelection(result, { kind: "existing", id: uuid }).name, "Mon iPhone");
+  assert.equal(resolveSelection(result, { kind: "profile", id: ipad, runtimeId: runtime }).family, "ipad");
+  for (const selection of [{ kind: "existing", id: newUuid }, { kind: "existing", id: "booted" }, { kind: "profile", id: wrong, runtimeId: runtime }, { kind: "profile", id: phone, runtimeId: older }]) {
+    assert.throws(() => resolveSelection(result, selection), /plus disponible/);
+  }
+  const raw = rawCatalog();
+  delete raw.runtimes[0].supportedDeviceTypes;
+  raw.devicetypes[1].minRuntimeVersion = 19 * 65536;
+  assert.deepEqual(parseCatalog(raw).profiles.map(p => p.id), [phone]);
+});
+
+test("Xcode is unavailable outside macOS and first-launch failure is guided", async () => {
+  assert.equal((await new IosSimulator({ platform: "linux" }).inspect()).ready, false);
+  const em = new IosSimulator({ platform: "darwin", findDeveloper: () => "/Xcode", run: async () => { throw Error("not ready"); } });
+  assert.match((await em.inspect()).hint, /Ouvrez Xcode/);
+  const noRuntime = new IosSimulator({ platform: "darwin", findDeveloper: () => "/Xcode", run: async (_cmd, args) => args.includes("list") ? JSON.stringify({ runtimes: [], devicetypes: [], devices: {} }) : "" });
+  const result = await noRuntime.inspect();
+  assert.equal(result.ready, false);
+  assert.equal(result.canDownload, true);
+});
+
+test("isolated source copy excludes generated Android data and refuses symlinks", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-copy-"));
+  try {
+    const source = path.join(root,"source"), copy = path.join(root,"copy");
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source,"package.json"), "{}");
+    for (const name of ["node_modules", ".git", "android", "dist"]) {
+      fs.mkdirSync(path.join(source,name));
+      fs.writeFileSync(path.join(source,name,"file"), "ignored");
+    }
+    await copyProject(source,copy);
+    assert.deepEqual(fs.readdirSync(copy), ["package.json"]);
+    fs.writeFileSync(path.join(copy,"package.json"), "modified");
+    assert.equal(fs.readFileSync(path.join(source,"package.json"),"utf8"), "{}");
+    fs.symlinkSync(source,path.join(source,"link"));
+    await assert.rejects(copyProject(source,path.join(root,"copy2")), /lien symbolique/);
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
+test("Xcode only accepts identified schemes and a simulator app inside derived output", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-settings-"));
+  try {
+    const project = path.join(root, "ios", "App");
+    fs.mkdirSync(path.join(project,"App.xcodeproj"),{recursive:true});
+    fs.mkdirSync(path.join(project,"App.xcworkspace"));
+    assert.deepEqual(findContainer(root), ["-workspace",path.join(project,"App.xcworkspace")]);
+    assert.equal(selectScheme(JSON.stringify({workspace:{schemes:["App","Pods"]}})), "App");
+    assert.throws(() => selectScheme(JSON.stringify({workspace:{schemes:["A","B"]}})), /Plusieurs schémas/);
+    const derived = path.join(root,"derived"), app = path.join(derived,"App.app");
+    fs.mkdirSync(app,{recursive:true});
+    const settings = { PRODUCT_TYPE:"com.apple.product-type.application", PLATFORM_NAME:"iphonesimulator", TARGET_BUILD_DIR:derived, FULL_PRODUCT_NAME:"App.app" };
+    assert.equal(appFromSettings(JSON.stringify([{buildSettings:settings}]), derived), app);
+    assert.throws(() => appFromSettings(JSON.stringify([{buildSettings:{...settings, PLATFORM_NAME:"iphoneos"}}]), derived), /application iOS/);
+    const external = path.join(root,"App.app"); fs.mkdirSync(external);
+    assert.throws(() => appFromSettings(JSON.stringify([{buildSettings:{...settings, TARGET_BUILD_DIR:root}}]), derived), /hors de la copie/);
+    assert.match(testBundleId({id:"test"}, "unsafe\n"), /^app\.apppublisher\.test\.p[0-9a-f]{16}$/);
+  } finally { fs.rmSync(root,{recursive:true,force:true}); }
+});
+
+function fixture({ web = false, failLaunch = false, failBuild = false } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ios-run-"));
+  const source = path.join(root,"source"); fs.mkdirSync(source);
+  const tmp = path.join(root,"temp"); fs.mkdirSync(tmp);
+  const data = rawCatalog();
+  let activeId = uuid;
+  const calls = [];
+  if (web) fs.writeFileSync(path.join(source,"package.json"), JSON.stringify({name:"demo",scripts:{build:"vite build"}}));
+  else fs.mkdirSync(path.join(source,"ios/App/App.xcodeproj"),{recursive:true});
+  fs.writeFileSync(path.join(source,"original.txt"),"untouched");
+  const emulator = new IosSimulator({
+    platform:"darwin", findDeveloper:() => "/Xcode", tempRoot:tmp, capacitorVersion:"8.5.0",
+    analyze:() => ({ packageManager:"npm",webDir:"dist" }),
+    run: async (cmd,args,opts) => {
+      calls.push({cmd,args,cwd:opts?.cwd});
+      if (cmd === "/usr/bin/xcrun") {
+        assert.equal(args[0],"simctl");
+        if(args[1] === "list") return JSON.stringify(data);
+        if(args[1] === "create") {
+          data.devices[runtime].push({ udid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", name:args[2], deviceTypeIdentifier:args[3],isAvailable:true,state:"Shutdown" });
+          activeId = data.devices[runtime].at(-1).udid;
+          return activeId;
+        }
+        assert.equal(args[2],activeId);
+        if(args[1] === "boot") data.devices[runtime].find(d => d.udid === activeId).state = "Booted";
+        if(args[1] === "install") assert.ok(fs.existsSync(args[3]));
+        if(args[1] === "launch") return failLaunch ? "unconfirmed" : "com.example.demo: 123";
+        return "";
+      }
+      if(cmd === "npm") {
+        assert.notEqual(opts.cwd,source);
+        if(args[0] === "install" && args.includes("@capacitor/ios@8.5.0")) {
+          for (const name of ["core","cli","ios"]) {
+            const folder = path.join(opts.cwd,"node_modules/@capacitor",name); fs.mkdirSync(folder,{recursive:true});
+            fs.writeFileSync(path.join(folder,"package.json"),JSON.stringify({version:"8.5.0"}));
+            if(name === "cli") { fs.mkdirSync(path.join(folder,"bin")); fs.writeFileSync(path.join(folder,"bin/capacitor"),""); }
+          }
+        }
+        return "";
+      }
+      if(cmd === "node") {
+        assert.notEqual(opts.cwd,source);
+        if(args[1] === "add") fs.mkdirSync(path.join(opts.cwd,"ios/App/App.xcodeproj"),{recursive:true});
+        return "";
+      }
+      if(cmd.endsWith("xcodebuild")) {
+        if(args.includes("-checkFirstLaunchStatus")) return "";
+        assert.notEqual(opts.cwd,source);
+        if(args.includes("-list")) return JSON.stringify({project:{schemes:["App"]}});
+        const derived = args[args.indexOf("-derivedDataPath") + 1];
+        assert.ok(args.includes("CODE_SIGNING_ALLOWED=NO"));
+        assert.ok(args.includes("iphonesimulator"));
+        assert.ok(args.includes("platform=iOS Simulator,id="+activeId));
+        if(args.includes("build")) {
+          if(failBuild) throw Error("Compilation impossible");
+          fs.mkdirSync(path.join(derived,"App.app"),{recursive:true});
+          fs.writeFileSync(path.join(derived,"App.app/Info.plist"),"");
+          return "";
+        }
+        if(args.includes("-showBuildSettings")) return JSON.stringify([{buildSettings:{
+          PRODUCT_TYPE:"com.apple.product-type.application",PLATFORM_NAME:"iphonesimulator",TARGET_BUILD_DIR:derived,FULL_PRODUCT_NAME:"App.app",
+        }}]);
+      }
+      if(cmd === "/usr/bin/plutil") return "com.example.demo";
+      if(cmd === "/usr/bin/open") return "";
+      throw Error("Unknown command "+cmd+" "+args.join(" "));
+    }
+  });
+  return { root, tmp, source, calls, emulator, start: selection => emulator.test({project:{id:"project",name:"Demo"},source,selection,progress:()=>{}}) };
+}
+
+test("native simulator build uses an isolated Debug target and verifies actual launch", async () => {
+  const f = fixture();
+  try {
+    const result = await f.start({kind:"existing",id:uuid});
+    assert.deepEqual(result,{ deviceName:"Mon iPhone",runtime:"iOS 18.5",bundleId:"com.example.demo"});
+    assert.equal(fs.readFileSync(path.join(f.source,"original.txt"),"utf8"),"untouched");
+    assert.deepEqual(fs.readdirSync(f.tmp),[]);
+    assert.equal(f.calls.some(c => c.args.includes("archive") || c.args.includes("erase") || c.args.includes("uninstall")),false);
+  } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
+});
+
+test("web-only project gets pinned Capacitor iOS and a new compatible iPad only in temporary copy", async () => {
+  const f = fixture({web:true});
+  try {
+    const selection = {kind:"profile",id:ipad,runtimeId:runtime};
+    await f.start(selection);
+    await f.start(selection);
+    assert.equal(f.calls.filter(c=>c.args[1] === "create").length,1);
+    assert.ok(f.calls.some(c=>c.args.includes("@capacitor/ios@8.5.0")));
+    assert.equal(fs.existsSync(path.join(f.source,"ios")),false);
+    assert.equal(fs.existsSync(path.join(f.source,"capacitor.config.json")),false);
+    assert.equal(fs.existsSync(path.join(f.source,"node_modules")),false);
+    assert.deepEqual(fs.readdirSync(f.tmp),[]);
+  } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
+});
+
+test("build or launch errors never claim success, and clean the temporary copy", async () => {
+  for (const options of [{failBuild:true},{failLaunch:true}]) {
+    const f = fixture(options);
+    try {
+      await assert.rejects(f.start({kind:"existing",id:uuid}), /Compilation impossible|lancement n'a pas pu être confirmé/);
+      if(options.failBuild) assert.equal(f.calls.some(c=>c.args[1] === "install"),false);
+      assert.deepEqual(fs.readdirSync(f.tmp),[]);
+    } finally { fs.rmSync(f.root,{recursive:true,force:true}); }
+  }
+});
+
+test("native IPC binds stored project, requires confirmation and executes no store publication; Web cannot simulate success", () => {
+  const root = path.resolve(__dirname,"..");
+  const main = fs.readFileSync(path.join(root,"electron/main.cjs"),"utf8");
+  const preload = fs.readFileSync(path.join(root,"electron/preload.cjs"),"utf8");
+  const web = fs.readFileSync(path.join(root,"src/core/bridge/web.ts"),"utf8");
+  const native = main.slice(main.indexOf("function requireIosTestProject"),main.indexOf('ipcMain.handle("android-test:inspect"'));
+  assert.match(native,/durableStore.get\("projects"\)/);
+  assert.match(native,/resolveWithinAllowed\(project.localPath\)/);
+  assert.ok(native.indexOf("dialog.showMessageBox") < native.indexOf("iosSimulator.test"));
+  assert.match(native,/ensureProjectTrusted\(source, trustStore, confirmProjectTrust\)/);
+  assert.doesNotMatch(native,/googlePlayPublisher|publishTrack|signingSessions/);
+  assert.match(preload,/inv\("ios-test:run", args\)/);
+  assert.match(web,/async run\(\) \{ throw new Error\("Le test iOS/);
+});

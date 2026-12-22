@@ -27,6 +27,7 @@ interface AppPublisherApi {
   publicationArtifacts: SystemBridge["publicationArtifacts"];
   androidPreparation: SystemBridge["androidPreparation"];
   androidCorrections: SystemBridge["androidCorrections"];
+  iosTest: SystemBridge["iosTest"];
   androidTest: SystemBridge["androidTest"];
   aab: SystemBridge["aab"];
   gradle: SystemBridge["gradle"];
@@ -118,6 +119,13 @@ export const electronBridge: SystemBridge = {
     preview: (projectPath, desired) => ensure().androidCorrections.preview(projectPath, desired),
     apply: (projectPath, desired, token) =>
       ensure().androidCorrections.apply(projectPath, desired, token),
+  },
+
+  iosTest: {
+    inspect: () => ensure().iosTest.inspect(),
+    status: () => ensure().iosTest.status(),
+    download: (projectId) => ensure().iosTest.download(projectId),
+    run: (args) => ensure().iosTest.run(args),
   },
 
   androidTest: {

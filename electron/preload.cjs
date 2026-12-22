@@ -162,6 +162,13 @@ contextBridge.exposeInMainWorld("appPublisher", {
       inv("android-corrections:apply", projectPath, desired, token),
   },
 
+  iosTest: {
+    inspect: () => inv("ios-test:inspect"),
+    status: () => inv("ios-test:status"),
+    download: (projectId) => inv("ios-test:download", projectId),
+    run: (args) => inv("ios-test:run", args),
+  },
+
   androidTest: {
     inspect: () => inv("android-test:inspect"),
     installTools: (projectId) => inv("android-test:install-tools", projectId),

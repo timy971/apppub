@@ -332,6 +332,13 @@ export const webBridge: SystemBridge = {
     },
   },
 
+  iosTest: {
+    async inspect() { return { ready: false, canDownload: false, runtimes: [], devices: [], profiles: [], hint: "Le simulateur iOS est disponible uniquement dans AppPublisher sur Mac." }; },
+    async status() { return null; },
+    async download() { throw new Error("Le téléchargement iOS est indisponible dans l’aperçu Web."); },
+    async run() { throw new Error("Le test iOS est indisponible dans l’aperçu Web."); },
+  },
+
   androidTest: {
     async inspect() {
       return {

@@ -407,6 +407,30 @@ export type AndroidTestResult =
       report: AndroidTestReport;
     };
 
+export interface IosSimProfile {
+  id: string;
+  name: string;
+  family: "iphone" | "ipad";
+  runtimeId: string;
+}
+export interface IosSimDevice extends IosSimProfile {
+  state: string;
+  typeId?: string;
+}
+export interface IosSimCatalog {
+  ready: boolean;
+  canDownload: boolean;
+  hint?: string;
+  runtimes: { id: string; name: string; version: string }[];
+  devices: IosSimDevice[];
+  profiles: IosSimProfile[];
+}
+export type IosTestSelection =
+  | { kind: "existing"; id: string }
+  | { kind: "profile"; id: string; runtimeId: string };
+export type IosTestResult = { cancelled: true } |
+  { cancelled: false; deviceName: string; runtime: string; bundleId: string };
+
 export interface SystemBridge {
   readonly runtime: "electron" | "web";
 
@@ -516,6 +540,13 @@ export interface SystemBridge {
       desired: AndroidCorrectionDesired,
       token: string,
     ): Promise<AndroidCorrectionResult>;
+  };
+
+  iosTest: {
+    inspect(): Promise<IosSimCatalog>;
+    status(): Promise<{ projectId: string; stage: string } | null>;
+    download(projectId: string): Promise<{ cancelled: boolean }>;
+    run(args: { projectId: string; selection: IosTestSelection }): Promise<IosTestResult>;
   };
 
   androidTest: {
