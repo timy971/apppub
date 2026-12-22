@@ -141,6 +141,29 @@ async function copyProject(source, target) {
     },
   });
 }
+// .git is intentionally excluded from the isolated copy. Capture source
+// provenance before copying, not from an unrelated parent repository.
+async function sourceRevision(run, source, env) {
+  try {
+    const git = args => run("git", args, { cwd: source, env, timeout: 10000 });
+    const root = (await git(["rev-parse", "--show-toplevel"])).trim();
+    if (fs.realpathSync(root) !== fs.realpathSync(source)) return null;
+    const sha = (await git(["rev-parse", "--verify", "HEAD"])).trim();
+    if (!/^[0-9a-f]{40,64}$/.test(sha)) return null;
+    // Do not attribute locally edited or untracked sources to a commit.
+    if ((await git(["status", "--porcelain", "--untracked-files=normal"])).trim()) return null;
+    return sha;
+  } catch { return null; }
+}
+function sourceBuildEnvironment(env, revision) {
+  const clean = { ...env };
+  // Do not inherit CI metadata from AppPublisher itself.
+  delete clean.VITE_GIT_COMMIT_SHA;
+  delete clean.GITHUB_SHA;
+  delete clean.VERCEL_GIT_COMMIT_SHA;
+  if (revision) clean.VITE_GIT_COMMIT_SHA = revision;
+  return clean;
+}
 function readJson(file) { return JSON.parse(fs.readFileSync(file, "utf8")); }
 function findContainer(root) {
   // Prefer CocoaPods workspace, then a single explicit project. Ignore generated
@@ -429,8 +452,11 @@ class IosSimulator {
       const copy = path.join(directory, "source");
       const derived = path.join(directory, "derived");
       progress("Création d'une copie isolée du projet…");
+      const revisionBefore = await sourceRevision(this.run, source, t.env);
       await copyProject(source, copy);
-      const preparation = await this.prepareSource(project, copy, t, progress);
+      const revisionAfter = await sourceRevision(this.run, source, t.env);
+      const revision = revisionBefore && revisionBefore === revisionAfter ? revisionBefore : null;
+      const preparation = await this.prepareSource(project, copy, { ...t, env: sourceBuildEnvironment(t.env, revision) }, progress);
       const choices = findContainer(copy);
       const device = await this.prepareDevice(t, selection, progress);
       progress("Recherche du schéma Xcode…");
@@ -466,4 +492,4 @@ class IosSimulator {
     } finally { await fs.promises.rm(directory, { recursive: true, force: true }); }
   }
 }
-module.exports = { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer, commandFailure, npmLockMismatch };
+module.exports = { IosSimulator, parseCatalog, resolveSelection, copyProject, findContainer, selectScheme, appFromSettings, testBundleId, xcodeDeveloper, simulatorViewer, commandFailure, npmLockMismatch, sourceRevision, sourceBuildEnvironment };
