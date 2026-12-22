@@ -46,14 +46,65 @@ test("catalogue includes available iPhone/iPad types and renamed simulators, not
   assert.deepEqual(parseCatalog(raw).profiles.map(p => p.id), [phone]);
 });
 
+test("device-specific iOS runtimes, string device identifiers and existing renamed devices remain selectable", () => {
+  const raw = rawCatalog();
+  const specific = "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4";
+  raw.runtimes.push({ identifier: specific, name: "iOS 27.2", version: "27.2", isAvailable: true, supportedDeviceTypes: [phone] });
+  const retained = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  raw.devices[specific] = [{ udid: retained, name: "Mon appareil", deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-19", isAvailable: true, state: "Shutdown" }];
+  const result = parseCatalog(raw);
+  assert.ok(result.runtimes.some(r => r.id === specific));
+  assert.equal(resolveSelection(result, { kind: "profile", id: phone, runtimeId: specific }).name, "iPhone 16");
+  assert.equal(resolveSelection(result, { kind: "existing", id: retained }).family, "iphone");
+  assert.throws(() => resolveSelection(result, { kind: "profile", id: ipad, runtimeId: specific }), /plus disponible/);
+});
+
 test("Xcode is unavailable outside macOS and first-launch failure is guided", async () => {
-  assert.equal((await new IosSimulator({ platform: "linux" }).inspect()).ready, false);
+  const unsupported = await new IosSimulator({ platform: "linux" }).inspect();
+  assert.equal(unsupported.ready, false);
+  assert.equal(unsupported.setupState, "unsupported");
+  if (!fs.existsSync("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild")) {
+    const missing = await new IosSimulator({ platform: "darwin", run: async () => "/nonexistent/xcode" }).inspect();
+    assert.equal(missing.setupState, "xcode-missing");
+  }
   const em = new IosSimulator({ platform: "darwin", findDeveloper: () => "/Xcode", run: async () => { throw Error("not ready"); } });
-  assert.match((await em.inspect()).hint, /Ouvrez Xcode/);
+  const unconfigured = await em.inspect();
+  assert.equal(unconfigured.setupState, "xcode-setup");
+  assert.match(unconfigured.hint, /Ouvrez Xcode/);
   const noRuntime = new IosSimulator({ platform: "darwin", findDeveloper: () => "/Xcode", run: async (_cmd, args) => args.includes("list") ? JSON.stringify({ runtimes: [], devicetypes: [], devices: {} }) : "" });
   const result = await noRuntime.inspect();
   assert.equal(result.ready, false);
   assert.equal(result.canDownload, true);
+  assert.equal(result.setupState, "runtime-missing");
+});
+
+test("setup diagnostics distinguish empty catalogue, failed catalogue and ready simulator", async () => {
+  function simulator(runList) {
+    return new IosSimulator({ platform: "darwin", findDeveloper: () => "/Xcode", run: async (_cmd, args) => args.includes("list") ? runList() : "" });
+  }
+  const empty = rawCatalog();
+  empty.devicetypes = [];
+  empty.devices = {};
+  assert.equal((await simulator(() => JSON.stringify(empty)).inspect()).setupState, "catalog-empty");
+  const unreadable = await simulator(() => { throw Error("catalogue failure"); }).inspect();
+  assert.equal(unreadable.setupState, "catalog-error");
+  assert.match(unreadable.hint, /vérifiez les composants iOS/);
+  const ready = await simulator(() => JSON.stringify(rawCatalog())).inspect();
+  assert.equal(ready.setupState, "ready");
+  assert.equal(ready.ready, true);
+});
+
+test("installation guide is visible before catalogue detection and uses the existing safe external-link bridge", () => {
+  const root = path.resolve(__dirname, "..");
+  const card = fs.readFileSync(path.join(root, "src/components/build-center/ios-test-card.tsx"), "utf8");
+  const guide = fs.readFileSync(path.join(root, "src/components/build-center/ios-test-prerequisites.tsx"), "utf8");
+  assert.ok(card.indexOf("<IosTestPrerequisites") < card.indexOf("{!catalog && <Button"));
+  assert.match(card, /bridge\(\).shell.openExternal\(url\)/);
+  assert.match(guide, /apps.apple.com\/fr\/app\/xcode\/id497799835/);
+  assert.match(guide, /Première ouverture de Xcode/);
+  assert.match(guide, /Installer le simulateur iOS/);
+  assert.match(guide, /Node.js/);
+  assert.match(guide, /CocoaPods \(si nécessaire\)/);
 });
 
 test("isolated source copy excludes generated Android data and refuses symlinks", async () => {

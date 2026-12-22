@@ -417,7 +417,12 @@ export interface IosSimDevice extends IosSimProfile {
   state: string;
   typeId?: string;
 }
+export type IosSetupState =
+  | "unsupported" | "xcode-missing" | "xcode-setup" | "catalog-error"
+  | "runtime-missing" | "catalog-empty" | "ready";
+
 export interface IosSimCatalog {
+  setupState: IosSetupState;
   ready: boolean;
   canDownload: boolean;
   hint?: string;

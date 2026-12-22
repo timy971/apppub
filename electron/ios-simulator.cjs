@@ -7,10 +7,12 @@ const { spawn } = require("node:child_process");
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const TYPE = /^com\.apple\.CoreSimulator\.SimDeviceType\.[A-Za-z0-9-]+$/;
-const RUNTIME = /^com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(?:-\d+){1,2}$/;
+// Some newer runtimes have a device-specific suffix, e.g. iOS-27-2-iPhone19-4.
+const RUNTIME = /^com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(?:-\d+){1,2}(?:-[A-Za-z][A-Za-z0-9-]{0,80})?$/;
 const BUNDLE = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 const label = (value) => typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 160) : "";
 const family = (name) => /^iPhone\b/i.test(name) ? "iphone" : /^iPad\b/i.test(name) ? "ipad" : null;
+const typeFamily = (id) => typeof id === "string" && TYPE.test(id) ? family(id.split(".").at(-1)) : null;
 const available = (item) => item?.isAvailable === true || (item?.isAvailable === undefined && item?.availability === "(available)");
 function versionNumber(version) {
   const match = /^(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?$/.exec(version || "");
@@ -21,7 +23,10 @@ function parseCatalog(raw) {
   const runtimes = (Array.isArray(data?.runtimes) ? data.runtimes : []).filter((r) =>
     available(r) && RUNTIME.test(r.identifier) && versionNumber(r.version) !== null)
     .map(r => ({ id: r.identifier, name: label(r.name) || "iOS " + r.version, version: r.version,
-      supported: Array.isArray(r.supportedDeviceTypes) ? r.supportedDeviceTypes.flatMap(t => typeof t?.identifier === "string" ? [t.identifier] : []) : null }));
+      supported: Array.isArray(r.supportedDeviceTypes) ? r.supportedDeviceTypes.flatMap(t => {
+        const id = typeof t === "string" ? t : t?.identifier;
+        return typeof id === "string" && TYPE.test(id) ? [id] : [];
+      }) : null }));
   const types = (Array.isArray(data?.devicetypes) ? data.devicetypes : []).filter(t => TYPE.test(t.identifier) && family(t.name))
     .map(t => ({ id: t.identifier, name: label(t.name), family: family(t.name), min: Number(t.minRuntimeVersion), max: Number(t.maxRuntimeVersion) }));
   const devices = [];
@@ -31,9 +36,9 @@ function parseCatalog(raw) {
     for (const device of list) {
       if (!available(device) || !UUID.test(device.udid)) continue;
       const type = types.find(t => t.id === device.deviceTypeIdentifier);
-      const kind = type?.family ?? family(device.name);
-      if (!kind || (device.deviceTypeIdentifier && !type)) continue;
-      devices.push({ id: device.udid, name: label(device.name), family: kind, runtimeId: runtime.id, state: label(device.state), typeId: type?.id });
+      const kind = type?.family ?? (device.deviceTypeIdentifier ? typeFamily(device.deviceTypeIdentifier) : family(device.name));
+      if (!kind) continue;
+      devices.push({ id: device.udid, name: label(device.name), family: kind, runtimeId: runtime.id, state: label(device.state), typeId: type?.id ?? device.deviceTypeIdentifier });
     }
   }
   const profiles = [];
@@ -41,7 +46,8 @@ function parseCatalog(raw) {
     const version = versionNumber(runtime.version);
     for (const type of types) {
       const knownRange = Number.isFinite(type.min) && Number.isFinite(type.max) && version >= type.min && version <= type.max;
-      if (runtime.supported ? !runtime.supported.includes(type.id) : !knownRange && !devices.some(d => d.runtimeId === runtime.id && d.typeId === type.id)) continue;
+      const alreadyExists = devices.some(d => d.runtimeId === runtime.id && d.typeId === type.id);
+      if (!alreadyExists && (runtime.supported ? !runtime.supported.includes(type.id) : !knownRange)) continue;
       profiles.push({ id: type.id, name: type.name, family: type.family, runtimeId: runtime.id });
     }
   }
@@ -167,13 +173,17 @@ function packageCommand(manager, action, packages = []) {
   return [manager, ["run", "build"]];
 }
 
+function setupError(setupState, message) {
+  return Object.assign(new Error(message), { setupState });
+}
+
 class IosSimulator {
   constructor({ platform = process.platform, run = execute, tempRoot = os.tmpdir(), analyze, capacitorVersion, findDeveloper } = {}) {
     this.platform = platform; this.run = run; this.tempRoot = tempRoot;
     this.analyze = analyze; this.capacitorVersion = capacitorVersion; this.findDeveloper = findDeveloper;
   }
   async developer() {
-    if (this.platform !== "darwin") throw new Error("Le simulateur iOS est disponible uniquement sur macOS.");
+    if (this.platform !== "darwin") throw setupError("unsupported", "Le simulateur iOS est disponible uniquement sur macOS.");
     if (this.findDeveloper) return this.findDeveloper();
     let selected = "";
     try { selected = (await this.run("/usr/bin/xcode-select", ["-p"], { timeout: 10000 })).trim(); } catch {}
@@ -181,14 +191,14 @@ class IosSimulator {
       if (path.isAbsolute(candidate) && fs.existsSync(path.join(candidate, "usr/bin/xcodebuild")) &&
           fs.existsSync(path.join(candidate, "Applications/Simulator.app"))) return fs.realpathSync(candidate);
     }
-    throw new Error("Installez Xcode depuis le Mac App Store, puis ouvrez-le une première fois.");
+    throw setupError("xcode-missing", "Installez Xcode depuis le Mac App Store, puis ouvrez-le une première fois. Les Command Line Tools seules ne suffisent pas.");
   }
   async tools() {
     const developer = await this.developer();
     const env = { ...process.env, DEVELOPER_DIR: developer };
     const xcode = path.join(developer, "usr/bin/xcodebuild");
     try { await this.run(xcode, ["-checkFirstLaunchStatus"], { env, timeout: 20000 }); }
-    catch { throw new Error("Ouvrez Xcode, acceptez sa licence et terminez l'installation des composants initiaux."); }
+    catch { throw setupError("xcode-setup", "Ouvrez Xcode, acceptez sa licence et terminez l'installation des composants initiaux."); }
     return { developer, env, xcode, sim: (args, timeout = 120000) => this.run("/usr/bin/xcrun", ["simctl", ...args], { env, timeout }) };
   }
   async catalog(t) { return parseCatalog(await t.sim(["list", "-j"], 30000)); }
@@ -196,10 +206,18 @@ class IosSimulator {
     try {
       const tools = await this.tools();
       const catalog = await this.catalog(tools);
-      return { ready: catalog.runtimes.length > 0, canDownload: true, ...catalog,
-        hint: catalog.runtimes.length ? undefined : "Aucune version iOS n'est installée. Téléchargez le premier simulateur." };
+      const ready = catalog.runtimes.length > 0 && (catalog.devices.length + catalog.profiles.length > 0);
+      const setupState = ready ? "ready" : catalog.runtimes.length ? "catalog-empty" : "runtime-missing";
+      return { ready, canDownload: true, setupState, ...catalog,
+        hint: ready ? undefined : setupState === "runtime-missing"
+          ? "Aucune version iOS n'est installée. Cliquez sur Installer le simulateur iOS."
+          : "Aucun iPhone ou iPad compatible détecté. Vérifiez les composants iOS de Xcode, puis actualisez." };
     } catch (error) {
-      return { ready: false, canDownload: false, runtimes: [], devices: [], profiles: [], hint: label(error.message) || "Impossible de détecter Xcode." };
+      const setupState = error.setupState || "catalog-error";
+      return { ready: false, canDownload: false, setupState, runtimes: [], devices: [], profiles: [],
+        hint: setupState === "catalog-error"
+          ? "Le catalogue iOS est inaccessible. Ouvrez Xcode et vérifiez les composants iOS dans Settings → Components, puis actualisez."
+          : label(error.message) };
     }
   }
   async download(progress) {

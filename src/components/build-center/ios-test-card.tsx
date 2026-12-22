@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, Download, Loader2, RefreshCw, Smartphone } from "lucide-react";
+import { CheckCircle2, Copy, Download, Loader2, RefreshCw, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { bridge } from "@/core/bridge";
 import type { IosSimCatalog, IosTestResult, IosTestSelection } from "@/core/bridge/types";
 import type { Project } from "@/core/types";
+import { IosTestPrerequisites } from "./ios-test-prerequisites";
 
 const field = "w-full rounded-md border bg-background px-3 py-2 text-sm";
 function errorText(error: unknown) {
@@ -24,6 +25,7 @@ export function IosTestCard({ project, building, onBusyChange }: {
   const [nativeBusy, setNativeBusy] = useState(false);
   const [stage, setStage] = useState("");
   const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
   const [result, setResult] = useState<Extract<IosTestResult, { cancelled: false }> | null>(null);
 
   // The main process owns the operation: navigation doesn't re-enable a second test.
@@ -43,14 +45,39 @@ export function IosTestCard({ project, building, onBusyChange }: {
   }, [project.id]);
   useEffect(() => { onBusyChange(busy || nativeBusy); }, [busy, nativeBusy, onBusyChange]);
 
+  async function openGuide(url: string) {
+    try {
+      if (!await bridge().shell.openExternal(url)) setError("Impossible d’ouvrir le lien. Ouvrez la page dans votre navigateur : " + url);
+    } catch { setError("Impossible d’ouvrir le lien. Ouvrez la page dans votre navigateur : " + url); }
+  }
+
+  async function copyDiagnostic() {
+    if (!catalog) return;
+    const diagnostic = [
+      "Diagnostic simulateur iOS / iPadOS",
+      "État : " + catalog.setupState,
+      ...(catalog.hint ? [catalog.hint] : []),
+      `Versions détectées : ${catalog.runtimes.length}`,
+      ...catalog.runtimes.map(r => `${r.name} — ${catalog.profiles.filter(p => p.runtimeId === r.id).length} modèles, ${catalog.devices.filter(d => d.runtimeId === r.id).length} appareils créés`),
+    ].join("\n");
+    try {
+      if (!await bridge().system.copyText(diagnostic)) throw new Error("Copie indisponible.");
+      setCopied(true);
+    } catch { setError("Impossible de copier le diagnostic."); }
+  }
+
   async function refresh() {
+    setCopied(false);
     setLoading(true);
     setError("");
     try {
       const next = await bridge().iosTest.inspect();
       setCatalog(next);
-      setRuntime(previous => next.runtimes.some(r => r.id === previous) ? previous :
-        [...next.runtimes].sort((a,b) => b.version.localeCompare(a.version, undefined, { numeric: true }))[0]?.id ?? "");
+      const hasModels = (id: string) => next.devices.some(d => d.runtimeId === id) || next.profiles.some(p => p.runtimeId === id);
+      const sorted = [...next.runtimes].sort((a,b) => b.version.localeCompare(a.version, undefined, { numeric: true }));
+      // A newer runtime can be installed without models. Don't default to an empty list.
+      setRuntime(previous => next.runtimes.some(r => r.id === previous && hasModels(previous)) ? previous :
+        sorted.find(r => hasModels(r.id))?.id ?? sorted[0]?.id ?? "");
       setSelection("");
     } catch (reason) { setError(errorText(reason)); }
     finally { setLoading(false); }
@@ -97,9 +124,10 @@ export function IosTestCard({ project, building, onBusyChange }: {
       </div>
       {bridge().runtime !== "electron" ? <p className="mt-4 text-sm text-muted-foreground">Disponible dans AppPublisher installé sur macOS.</p> : (
         <div className="mt-4 space-y-3">
+          <IosTestPrerequisites state={catalog?.setupState} project={project} onOpenLink={(url) => void openGuide(url)} />
           {!catalog && <Button disabled={disabled} onClick={() => void refresh()}>
             {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
-            {loading ? "Recherche de Xcode…" : "Choisir un iPhone ou iPad"}
+            {loading ? "Vérification de Xcode et des simulateurs…" : "Vérifier l’installation et choisir un appareil"}
           </Button>}
           {catalog && <>
             {catalog.hint && <p className="rounded-lg border p-3 text-sm" role="status">{catalog.hint}</p>}
@@ -107,7 +135,11 @@ export function IosTestCard({ project, building, onBusyChange }: {
               <label className="block space-y-1 text-sm font-medium">
                 <span>Version iOS / iPadOS</span>
                 <select className={field} value={runtime} onChange={event => { setRuntime(event.target.value); setSelection(""); }} disabled={disabled}>
-                  {catalog.runtimes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                  {catalog.runtimes.map(r => {
+                    const modelCount = catalog.profiles.filter(p => p.runtimeId === r.id).length;
+                    const deviceCount = catalog.devices.filter(d => d.runtimeId === r.id).length;
+                    return <option key={r.id} value={r.id}>{r.name} · {modelCount} modèles, {deviceCount} créés</option>;
+                  })}
                 </select>
               </label>
               <div className="grid gap-2 sm:grid-cols-2">
@@ -129,14 +161,14 @@ export function IosTestCard({ project, building, onBusyChange }: {
                   </optgroup>}
                 </select>
               </label>
-              {!filtered.length && <p className="text-xs text-muted-foreground">Aucun modèle compatible ne correspond à ces filtres.</p>}
+              {!filtered.length && <p className="text-xs text-muted-foreground">{choices.length ? "Aucun modèle compatible ne correspond à ces filtres." : "Aucun modèle disponible pour cette version d’iOS : choisissez une autre version ou installez un simulateur depuis Xcode."}</p>}
             </div>}
             <div className="flex flex-wrap gap-2">
               {catalog.ready && <Button disabled={disabled || !selected} onClick={() => void run()}><Smartphone className="h-4 w-4" /> Compiler, installer et ouvrir</Button>}
               <Button variant="outline" disabled={disabled} onClick={() => void refresh()}><RefreshCw className={loading ? "h-4 w-4 animate-spin" : "h-4 w-4"} /> Actualiser</Button>
               {catalog.canDownload && <Button variant="outline" disabled={disabled} onClick={() => void download()}><Download className="h-4 w-4" /> {catalog.ready ? "Télécharger l’iOS proposé par Xcode" : "Installer le simulateur iOS"}</Button>}
+              <Button variant="outline" disabled={loading} onClick={() => void copyDiagnostic()}>{copied ? <CheckCircle2 className="h-4 w-4" /> : <Copy className="h-4 w-4" />}{copied ? "Diagnostic copié" : "Copier le diagnostic"}</Button>
             </div>
-            {catalog.canDownload && <p className="text-xs text-muted-foreground">Pour installer d'autres versions d’iOS, ouvrez Xcode → Settings → Components (ou Platforms selon la version), puis actualisez.</p>}
           </>}
           {(busy || nativeBusy) && <p className="rounded-lg bg-muted p-3 text-sm" role="status" aria-live="polite"><Loader2 className="mr-2 inline h-4 w-4 animate-spin" />{stage || "Préparation…"} Gardez AppPublisher ouvert.</p>}
           {error && <p className="rounded-lg border border-danger/40 p-3 text-sm break-words whitespace-pre-wrap" role="alert">{error}</p>}
